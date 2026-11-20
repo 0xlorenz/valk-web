@@ -1,0 +1,385 @@
+use web
+use valk.core
+use valk.http
+use valk.time
+
+test "Session: data manipulation, regeneration, destroy, and flash messages" {
+    let sess = web.Session.new()
+    assert(sess.is_new)
+    assert(!sess.dirty)
+    assert(!sess.destroyed)
+    assert(sess.id.bytes > 20)
+
+    sess.set("user", "alice")
+    assert(sess.dirty)
+    assert(sess.has("user"))
+    assert((sess.get("user") ?? "") == "alice")
+    assert(!isset(sess.get("missing")))
+
+    sess.remove("user")
+    assert(!sess.has("user"))
+
+    // Flash messages are read once then cleared
+    sess.flash("notice", "Saved!")
+    sess.flash("warn", "Check email")
+    assert((sess.get_flash("notice") ?? "") == "Saved!")
+    assert(!isset(sess.get_flash("notice")))
+
+    let all = sess.flashes()
+    assert(all.length == 1)
+    assert(all.get("warn") !! == "Check email")
+    assert(sess.flashes().length == 0)
+
+    // Regenerate ID preserves data
+    sess.set("role", "admin")
+    let old_id = sess.id
+    let new_id = sess.regenerate_id()
+    assert(new_id != old_id)
+    assert(sess.id == new_id)
+    assert((sess.get("role") ?? "") == "admin")
+
+    // Destroy clears data and sets destroyed flag
+    sess.destroy()
+    assert(sess.destroyed)
+    assert(!sess.has("role"))
+
+    // clear() on non-empty vs empty session
+    let s2 = web.Session.new()
+    s2.clear()
+    assert(!s2.dirty)
+    s2.set("a", "1")
+    s2.flash("f", "2")
+    s2.dirty = false
+    s2.clear()
+    assert(s2.dirty && !s2.has("a") && !isset(s2.get_flash("f")))
+}
+
+test "MemorySessionStore: save, load, isolation, delete, and cleanup" {
+    let store = web.MemorySessionStore.new()
+    let data = Map[String]{ "k" => "v" }
+    store.save("s1", data, 60)
+    // Mutating original map does not affect stored copy
+    data.set("k", "mutated")
+
+    let loaded = store.load("s1") ?! panic("expected session")
+    assert(loaded.get("k") !! == "v")
+    // Mutating loaded map does not affect stored copy
+    loaded.set("k", "changed")
+    assert((store.load("s1") ?! panic("expected")).get("k") !! == "v")
+    assert(store.count() == 1)
+
+    store.delete("s1")
+    assert(!isset(store.load("s1")))
+    assert(store.count() == 0)
+
+    // Expiry check (1s TTL)
+    store.save("short", Map[String]{ "x" => "1" }, 1)
+    assert(isset(store.load("short")))
+    time.sleep_ms(1100)
+    assert(store.cleanup() == 1)
+    assert(!isset(store.load("short")))
+}
+
+test "CookieSessionStore: encode, load, tamper and wrong-key rejection" {
+    let empty_err = false
+    web.CookieSessionStore.new("") ! {
+        if error_is(E.code, key) : empty_err = true
+    }
+    assert(empty_err)
+
+    let store = web.CookieSessionStore.new("stateless-session-key") !!
+    let token = store.encode("sid-1", Map[String]{ "user" => "bob" }, 300) !!
+    let loaded = store.load(token) ?! panic("expected decoded session")
+    assert(loaded.get("user") !! == "bob")
+
+    // Wrong key cannot decode
+    let other = web.CookieSessionStore.new("different-key") !!
+    assert(!isset(other.load(token)))
+
+    // Tampered token cannot decode
+    assert(!isset(store.load(token + "x")))
+
+    // Expired token cannot decode
+    let short_tok = store.encode("sid-exp", Map[String]{ "k" => "v" }, 1) !!
+    assert(isset(store.load(short_tok)))
+    time.sleep_ms(1100)
+    assert(!isset(store.load(short_tok)))
+}
+
+test "Session HTTP: MemorySessionStore persistence, flash, regenerate_id, destroy, signed tamper" {
+    let port: u16 = 19811
+    let store = web.MemorySessionStore.new()
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let sess = web.session(req) ?! return http.Response.text("no-session", 500)
+        if req.path == "/login" {
+            sess.set("user", "alice")
+            sess.flash("msg", "Welcome!")
+            return http.Response.text("logged-in:" + sess.id)
+        }
+        if req.path == "/me" {
+            let user = sess.get("user") ?? "anon"
+            let msg = sess.get_flash("msg") ?? "none"
+            return http.Response.text(user + "|" + msg + "|" + sess.id)
+        }
+        if req.path == "/rotate" {
+            let old_id = sess.id
+            let new_id = sess.regenerate_id()
+            return http.Response.text(old_id + "->" + new_id)
+        }
+        if req.path == "/logout" {
+            sess.destroy()
+            return http.Response.text("bye")
+        }
+        if req.path == "/slow" {
+            let tag = req.query_param("tag") !? ""
+            sess.set("tag", tag)
+            time.sleep_ms(60)
+            let check = (web.session(req) ?! return http.Response.empty(500)).get("tag") ?? ""
+            return http.Response.text(check)
+        }
+        return http.Response.empty(404)
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        cookie_name: "app_sid"
+        secret: "session-hmac-secret"
+        cookie: web.CookieOptions { secure: false }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    // 1. Login sets session data & flash
+    let r1 = client.get(base + "/login") !!
+    assert(r1.status == 200 && r1.body.starts_with("logged-in:"))
+    let login_cookie = find_cookie(r1, "app_sid") ?! panic("expected session cookie")
+
+    // 2. First /me reads user and consumes flash
+    let r2 = client.get(base + "/me") !!
+    assert(r2.body.starts_with("alice|Welcome!|"))
+
+    // 3. Second /me sees user still set, flash already cleared
+    let r3 = client.get(base + "/me") !!
+    assert(r3.body.starts_with("alice|none|"))
+
+    // 4. Regenerate ID rotates cookie and invalidates old session ID
+    let r4 = client.get(base + "/rotate") !!
+    let rotated_cookie = find_cookie(r4, "app_sid") ?! panic("expected rotated cookie")
+    assert(rotated_cookie.value != login_cookie.value)
+    // New cookie preserves session data
+    let r5 = client.get(base + "/me") !!
+    assert(r5.body.starts_with("alice|none|"))
+    // Old cookie no longer loads session data
+    let old_try = http.get(base + "/me", http.Options { headers: http.Headers { "Cookie" => "app_sid=" + login_cookie.value } }) !!
+    assert(old_try.body.starts_with("anon|none|"))
+
+    // 5. Tampered cookie is rejected and gets a fresh anonymous session
+    let tampered_try = http.get(base + "/me", http.Options { headers: http.Headers { "Cookie" => "app_sid=forged.signature" } }) !!
+    assert(tampered_try.body.starts_with("anon|none|"))
+
+    // 6. Concurrent overlapping requests keep sessions isolated
+    let c1 = co http.get(base + "/slow?tag=first")
+    time.sleep_ms(10)
+    let c2 = co http.get(base + "/slow?tag=second")
+    assert((await c1 !!).body == "first")
+    assert((await c2 !!).body == "second")
+
+    // 7. Destroy clears store and expires cookie
+    let r6 = client.get(base + "/logout") !!
+    assert(r6.body == "bye")
+    let expired_c = find_cookie(r6, "app_sid") ?! panic("expected clear cookie")
+    assert((expired_c.max_age ?? -1) == 0)
+    let r7 = client.get(base + "/me") !!
+    assert(r7.body.starts_with("anon|none|"))
+
+    client.close()
+    server.shutdown()
+    await running !!
+}
+
+test "Session HTTP: stateless CookieSessionStore end-to-end" {
+    let port: u16 = 19812
+    let store = web.CookieSessionStore.new("cookie-store-master-secret") !!
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let sess = web.session(req) ?! return http.Response.empty(500)
+        if req.path == "/set" {
+            sess.set("user", "carol")
+            sess.flash("ok", "done")
+            return http.Response.text("ok")
+        }
+        if req.path == "/get" {
+            let user = sess.get("user") ?? "guest"
+            let ok = sess.get_flash("ok") ?? "empty"
+            return http.Response.text(user + ":" + ok)
+        }
+        if req.path == "/destroy" {
+            sess.destroy()
+            return http.Response.text("destroyed")
+        }
+        return http.Response.empty(404)
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        cookie_name: "stateless_sess"
+        cookie: web.CookieOptions { secure: false }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    let r1 = client.get(base + "/set") !!
+    let c = find_cookie(r1, "stateless_sess") ?! panic("expected stateless cookie")
+    assert(!c.value.contains("carol"))
+
+    let r2 = client.get(base + "/get") !!
+    assert(r2.body == "carol:done")
+
+    // Flash consumed -> updated encrypted cookie sent -> third request sees empty flash
+    let r3 = client.get(base + "/get") !!
+    assert(r3.body == "carol:empty")
+
+    // Tampered cookie starts fresh guest session
+    let r_tamper = http.get(base + "/get", http.Options { headers: http.Headers { "Cookie" => "stateless_sess=tampered" + c.value } }) !!
+    assert(r_tamper.body == "guest:empty")
+
+    // Destroy clears cookie
+    let r4 = client.get(base + "/destroy") !!
+    assert(r4.body == "destroyed")
+    let r5 = client.get(base + "/get") !!
+    assert(r5.body == "guest:empty")
+
+    client.close()
+    server.shutdown()
+    await running !!
+}
+
+class CustomStoreData {
+    items: HashMap[String, Map[String]] (.new())
+    saves: uint (0)
+}
+
+class CustomSessionStore $atomic is web.SessionStore {
+    - state: core.Lock[CustomStoreData]
+
+    static fn new() SELF {
+        return SELF {
+            state: core.Lock[CustomStoreData].new(CustomStoreData {}) !!
+        }
+    }
+
+    + fn load(id: String) ?Map[String] @threadsafe {
+        lock this.state as s {
+            let m = s.items.get(id) ! return null
+            let out = Map[String].new()
+            each m as v, k : out.set(k, v)
+            return out
+        }
+    }
+
+    + fn save(id: String, data: Map[String], ttl_seconds: uint) @threadsafe {
+        let _ = ttl_seconds
+        let copy = Map[String].new()
+        each data as v, k : copy.set(k, v)
+        lock this.state as s {
+            s.items.set(id, copy)
+            s.saves++
+        }
+    }
+
+    + fn delete(id: String) @threadsafe {
+        lock this.state as s {
+            s.items.remove(id)
+        }
+    }
+
+    fn save_count() uint @threadsafe {
+        lock this.state as s : return s.saves
+    }
+}
+
+test "Session HTTP: custom pluggable SessionStore implementation" {
+    let port: u16 = 19813
+    let store = CustomSessionStore.new()
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let sess = web.session(req) ?! return http.Response.empty(500)
+        if req.path == "/write" {
+            sess.set("theme", "dark")
+            return http.Response.text("saved")
+        }
+        return http.Response.text(sess.get("theme") ?? "light")
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        cookie: web.CookieOptions { secure: false }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    assert((client.get(base + "/write") !!).body == "saved")
+    assert((client.get(base + "/read") !!).body == "dark")
+    assert(store.save_count() == 1)
+
+    client.close()
+    server.shutdown()
+    await running !!
+}
+
+test "Session HTTP: untouched new sessions are not saved, unknown IDs are not adopted, rolling refreshes cookie" {
+    let port: u16 = 19822
+    let store = web.MemorySessionStore.new()
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let sess = web.session(req) ?! return http.Response.empty(500)
+        if req.path == "/init" {
+            sess.set("ok", "1")
+            return http.Response.text(sess.id)
+        }
+        return http.Response.text(sess.id)
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        cookie_name: "sid"
+        rolling: true
+        cookie: web.CookieOptions { secure: false }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+
+    // Untouched request does not store session or set cookie
+    let r_idle = http.get(base + "/idle") !!
+    assert(!isset(find_cookie(r_idle, "sid")))
+    assert(store.count() == 0)
+
+    // Unknown session ID in Cookie header is NOT adopted (prevents session fixation)
+    let r_fix = http.get(base + "/init", http.Options {
+        headers: http.Headers { "Cookie" => "sid=attacker-chosen-id" }
+    }) !!
+    assert(r_fix.body != "attacker-chosen-id")
+    let issued = find_cookie(r_fix, "sid") ?! panic("expected issued sid cookie")
+    assert(issued.value == r_fix.body)
+
+    // Rolling option refreshes Set-Cookie even on read-only request
+    let r_roll = http.get(base + "/idle", http.Options {
+        headers: http.Headers { "Cookie" => "sid=" + issued.value }
+    }) !!
+    assert(isset(find_cookie(r_roll, "sid")))
+
+    server.shutdown()
+    await running !!
+}

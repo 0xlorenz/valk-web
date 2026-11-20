@@ -1,0 +1,207 @@
+use web
+use valk.http
+
+test "CORS HTTP: exact origin list, credentials, preflight, and Vary merging" {
+    let port: u16 = 19816
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let res = http.Response.text("hello " + req.path)
+        res.set_header("Vary", "Accept-Encoding")
+        return res
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.cors_middleware(web.CorsOptions {
+        allowed_origins: .{ "https://app.example.com", "https://admin.example.com" }
+        allowed_methods: .{ "GET", "POST", "DELETE" }
+        allowed_headers: .{ "Content-Type", "Authorization" }
+        exposed_headers: .{ "X-Request-Id" }
+        allow_credentials: true
+        max_age: 600
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+
+    // 1. Allowed origin on GET
+    let r_ok = http.get(base + "/api", http.Options {
+        headers: http.Headers { "Origin" => "https://app.example.com" }
+    }) !!
+    assert(r_ok.status == 200)
+    assert((r_ok.headers.get("access-control-allow-origin") !? "") == "https://app.example.com")
+    assert((r_ok.headers.get("access-control-allow-credentials") !? "") == "true")
+    assert((r_ok.headers.get("access-control-expose-headers") !? "") == "X-Request-Id")
+    let vary = r_ok.headers.get("vary") !? ""
+    assert(vary.contains("Accept-Encoding") && vary.contains("Origin"))
+
+    // 2. Disallowed origin gets no ACAO header
+    let r_bad = http.get(base + "/api", http.Options {
+        headers: http.Headers { "Origin" => "https://evil.example.net" }
+    }) !!
+    assert(r_bad.status == 200)
+    assert(!r_bad.headers.has("access-control-allow-origin"))
+    assert((r_bad.headers.get("vary") !? "").contains("Origin"))
+
+    // 3. Preflight OPTIONS for allowed origin and method
+    let r_pre = http.request("OPTIONS", base + "/api", http.Options {
+        headers: http.Headers {
+            "Origin" => "https://admin.example.com"
+            "Access-Control-Request-Method" => "DELETE"
+            "Access-Control-Request-Headers" => "Authorization"
+        }
+    }) !!
+    assert(r_pre.status == 204)
+    assert((r_pre.headers.get("access-control-allow-origin") !? "") == "https://admin.example.com")
+    assert((r_pre.headers.get("access-control-allow-methods") !? "") == "GET, POST, DELETE")
+    assert((r_pre.headers.get("access-control-allow-headers") !? "") == "Content-Type, Authorization")
+    assert((r_pre.headers.get("access-control-allow-credentials") !? "") == "true")
+    assert((r_pre.headers.get("access-control-max-age") !? "") == "600")
+    assert((r_pre.headers.get("vary") !? "").contains("Origin"))
+
+    // 4. Preflight OPTIONS for disallowed method returns 204 without ACAO
+    let r_pre_bad_method = http.request("OPTIONS", base + "/api", http.Options {
+        headers: http.Headers {
+            "Origin" => "https://app.example.com"
+            "Access-Control-Request-Method" => "PATCH"
+        }
+    }) !!
+    assert(r_pre_bad_method.status == 204)
+    assert(!r_pre_bad_method.headers.has("access-control-allow-origin"))
+
+    server.shutdown()
+    await running !!
+}
+
+test "CORS HTTP: wildcard and custom predicate origin matching" {
+    let port1: u16 = 19817
+    let s1 = http.Server.new("127.0.0.1", port1, fn(req: http.Request) http.Response {
+        let _ = req
+        return http.Response.text("ok")
+    })
+    s1.add_middleware(web.cors_middleware())
+    let run1 = co s1.start(1)
+    wait_for_port(port1)
+
+    let r_star = http.get("http://127.0.0.1:" + port1 + "/", http.Options {
+        headers: http.Headers { "Origin" => "https://any.site" }
+    }) !!
+    assert((r_star.headers.get("access-control-allow-origin") !? "") == "*")
+    assert((r_star.headers.get("vary") !? "").contains("Origin"))
+
+    // Empty allowed_headers echoes Access-Control-Request-Headers on preflight
+    let r_echo = http.request("OPTIONS", "http://127.0.0.1:" + port1 + "/", http.Options {
+        headers: http.Headers {
+            "Origin" => "https://any.site"
+            "Access-Control-Request-Method" => "POST"
+            "Access-Control-Request-Headers" => "X-Custom-Header"
+        }
+    }) !!
+    assert(r_echo.status == 204)
+    assert((r_echo.headers.get("access-control-allow-headers") !? "") == "X-Custom-Header")
+
+    s1.shutdown()
+    await run1 !!
+
+    // Custom predicate
+    let port2: u16 = 19818
+    let s2 = http.Server.new("127.0.0.1", port2, fn(req: http.Request) http.Response {
+        let _ = req
+        return http.Response.text("ok")
+    })
+    s2.add_middleware(web.cors_middleware(web.CorsOptions {
+        allow_origin_fn: fn(origin: String) bool {
+            return origin.ends_with(".trusted.dev")
+        }
+    }))
+    let run2 = co s2.start(1)
+    wait_for_port(port2)
+
+    let r_match = http.get("http://127.0.0.1:" + port2 + "/", http.Options {
+        headers: http.Headers { "Origin" => "https://api.trusted.dev" }
+    }) !!
+    assert((r_match.headers.get("access-control-allow-origin") !? "") == "https://api.trusted.dev")
+
+    let r_nomatch = http.get("http://127.0.0.1:" + port2 + "/", http.Options {
+        headers: http.Headers { "Origin" => "https://untrusted.org" }
+    }) !!
+    assert(!r_nomatch.headers.has("access-control-allow-origin"))
+
+    s2.shutdown()
+    await run2 !!
+}
+
+test "SecurityHeaders HTTP: defaults, custom CSP/Permissions-Policy, and route override" {
+    let port: u16 = 19819
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let res = http.Response.html("<h1>Hi</h1>")
+        if req.path == "/embed" {
+            res.set_header("X-Frame-Options", "SAMEORIGIN")
+        }
+        return res
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.security_headers_middleware(web.SecurityHeaders {
+        content_security_policy: "default-src 'self'"
+        permissions_policy: "camera=(), microphone=()"
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let r1 = http.get(base + "/") !!
+    assert((r1.headers.get("x-content-type-options") !? "") == "nosniff")
+    assert((r1.headers.get("x-frame-options") !? "") == "DENY")
+    assert((r1.headers.get("referrer-policy") !? "") == "strict-origin-when-cross-origin")
+    assert((r1.headers.get("strict-transport-security") !? "") == "max-age=31536000; includeSubDomains")
+    assert((r1.headers.get("content-security-policy") !? "") == "default-src 'self'")
+    assert((r1.headers.get("permissions-policy") !? "") == "camera=(), microphone=()")
+
+    // Handler override is preserved
+    let r2 = http.get(base + "/embed") !!
+    assert((r2.headers.get("x-frame-options") !? "") == "SAMEORIGIN")
+    assert((r2.headers.get("x-content-type-options") !? "") == "nosniff")
+
+    server.shutdown()
+    await running !!
+}
+
+test "CORS & SecurityHeaders HTTP: wildcard with credentials echoes origin, empty security headers omitted" {
+    let port: u16 = 19823
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let _ = req
+        return http.Response.text("ok")
+    })
+    server.add_middleware(web.cors_middleware(web.CorsOptions {
+        allowed_origins: .{ "*" }
+        allow_credentials: true
+    }))
+    server.add_middleware(web.security_headers_middleware(web.SecurityHeaders {
+        strict_transport_security: ""
+        frame_options: ""
+        cross_origin_opener_policy: "same-origin"
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+
+    // Without Origin header, no ACAO is sent
+    let r_no_origin = http.get(base + "/") !!
+    assert(!r_no_origin.headers.has("access-control-allow-origin"))
+    assert(!r_no_origin.headers.has("strict-transport-security"))
+    assert(!r_no_origin.headers.has("x-frame-options"))
+    assert((r_no_origin.headers.get("cross-origin-opener-policy") !? "") == "same-origin")
+
+    // With Origin + wildcard + credentials, exact Origin is echoed (not "*")
+    let r_cred = http.get(base + "/", http.Options {
+        headers: http.Headers { "Origin" => "https://client.example" }
+    }) !!
+    assert((r_cred.headers.get("access-control-allow-origin") !? "") == "https://client.example")
+    assert((r_cred.headers.get("access-control-allow-credentials") !? "") == "true")
+
+    server.shutdown()
+    await running !!
+}

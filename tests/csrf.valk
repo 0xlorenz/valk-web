@@ -1,0 +1,142 @@
+use web
+use valk.http
+
+test "CSRF HTTP: safe methods issue cookie, unsafe methods verify header or form token" {
+    let port: u16 = 19814
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        if req.path == "/form" {
+            let tok = web.csrf_token(req) ?? ""
+            let input = web.csrf_hidden_input(req)
+            return http.Response.text(tok + "\n" + input)
+        }
+        if req.path == "/submit" || req.path == "/webhook" {
+            return http.Response.text("accepted:" + req.method)
+        }
+        return http.Response.empty(404)
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.csrf_middleware(web.CsrfOptions {
+        secret: "csrf-test-secret"
+        cookie: web.CookieOptions { secure: false }
+        exempt_paths: .{ "/webhook" }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    // 1. Safe GET issues CSRF cookie and exposes token + hidden input
+    let r_get = client.get(base + "/form") !!
+    assert(r_get.status == 200)
+    let lines = r_get.body.split("\n")
+    let token = lines.get(0) !!
+    let hidden = lines.get(1) !!
+    assert(token.bytes > 20)
+    assert(hidden == "<input type=\"hidden\" name=\"_csrf\" value=\"" + token + "\">")
+    let csrf_cookie = find_cookie(r_get, "_csrf") ?! panic("expected _csrf cookie")
+
+    // 2. Subsequent GET reuses the same token
+    let r_get2 = client.get(base + "/form") !!
+    assert(r_get2.body.split("\n").get(0) !! == token)
+
+    // 3. POST without any cookie -> 403
+    let r_nocookie = http.post(base + "/submit", "name=alice") !!
+    assert(r_nocookie.status == 403)
+
+    // 4. POST with cookie but no token -> 403
+    let r_notoken = client.post(base + "/submit", "name=alice") !!
+    assert(r_notoken.status == 403)
+
+    // 5. POST with wrong header token -> 403
+    let r_wrong = client.post(base + "/submit", "name=alice", http.Options {
+        headers: http.Headers { "X-CSRF-Token" => "wrong-token" }
+    }) !!
+    assert(r_wrong.status == 403)
+
+    // 6. POST with tampered cookie even with matching token -> 403
+    let r_tampered = http.post(base + "/submit", "", http.Options {
+        headers: http.Headers {
+            "Cookie" => "_csrf=forged." + csrf_cookie.value
+            "X-CSRF-Token" => token
+        }
+    }) !!
+    assert(r_tampered.status == 403)
+
+    // 7. POST with valid X-CSRF-Token header -> 200
+    let r_ok_hdr = client.post(base + "/submit", "hello", http.Options {
+        headers: http.Headers { "X-CSRF-Token" => token }
+    }) !!
+    assert(r_ok_hdr.status == 200 && r_ok_hdr.body == "accepted:POST")
+
+    // 8. PUT / PATCH / DELETE with valid X-XSRF-Token header -> 200
+    let xsrf_opts = fn() http.Options {
+        return http.Options { headers: http.Headers { "X-XSRF-Token" => token } }
+    }
+    assert((client.put(base + "/submit", "x", xsrf_opts()) !!).status == 200)
+    assert((client.patch(base + "/submit", "x", xsrf_opts()) !!).status == 200)
+    assert((client.delete(base + "/submit", xsrf_opts()) !!).status == 200)
+
+    // 9. POST with valid form field _csrf -> 200
+    let r_form = client.post(base + "/submit", "_csrf=" + token + "&name=bob", http.Options {
+        headers: http.Headers { "Content-Type" => "application/x-www-form-urlencoded" }
+    }) !!
+    assert(r_form.status == 200 && r_form.body == "accepted:POST")
+
+    // 9b. POST with valid JSON body _csrf field -> 200
+    let r_json = client.post(base + "/submit", "{\"_csrf\":\"" + token + "\"}", http.Options {
+        headers: http.Headers { "Content-Type" => "application/json" }
+    }) !!
+    assert(r_json.status == 200 && r_json.body == "accepted:POST")
+
+    // 9c. HEAD and OPTIONS safe methods pass through
+    assert((client.head(base + "/form") !!).status == 200)
+    assert((client.request("OPTIONS", base + "/form") !!).status == 200)
+
+    // 10. Exempt path succeeds without CSRF token
+    let r_exempt = http.post(base + "/webhook", "{}") !!
+    assert(r_exempt.status == 200 && r_exempt.body == "accepted:POST")
+
+    client.close()
+    server.shutdown()
+    await running !!
+}
+
+test "CSRF HTTP: custom field_name and auto-generated secret" {
+    let port: u16 = 19815
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        if req.method == "GET" : return http.Response.text(web.csrf_hidden_input(req))
+        return http.Response.text("ok")
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.csrf_middleware(web.CsrfOptions {
+        field_name: "auth_token"
+        cookie_name: "xsrf_tok"
+        cookie: web.CookieOptions { secure: false }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    let r1 = client.get(base + "/") !!
+    assert(r1.body.starts_with("<input type=\"hidden\" name=\"auth_token\" value=\""))
+    let marker = "value=\""
+    let start = (r1.body.index_of(marker) !!) + marker.bytes
+    let end = r1.body.index_of("\"", start) !!
+    let tok = r1.body.range(start, end - start)
+
+    let r2 = client.post(base + "/", "auth_token=" + tok, http.Options {
+        headers: http.Headers { "Content-Type" => "application/x-www-form-urlencoded" }
+    }) !!
+    assert(r2.status == 200 && r2.body == "ok")
+
+    client.close()
+    server.shutdown()
+    await running !!
+}

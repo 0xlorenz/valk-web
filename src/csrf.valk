@@ -1,0 +1,161 @@
+use valk.crypto
+use valk.http
+
+class CsrfContext {
+    token: String
+    field_name: String
+}
+
+// Thread-local map of in-flight request pointer -> active CSRF token & field name
+global active_csrf: HashMap[uint, CsrfContext] (.new())
+
+/// Configuration for `csrf_middleware`.
++ class CsrfOptions {
+    /// HMAC secret used to sign the CSRF cookie.
+    ///
+    /// Leave empty to generate a random per-process secret; set an explicit secret when
+    /// running multiple server instances behind a load balancer.
+    + secret: String ("")
+    /// Name of the cookie holding the signed CSRF token; defaults to `"_csrf"`.
+    + cookie_name: String ("_csrf")
+    /// Form field name inspected on unsafe requests; defaults to `"_csrf"`.
+    + field_name: String ("_csrf")
+    /// Request header names inspected on unsafe requests, in priority order.
+    + header_names: Array[String] (.{ "X-CSRF-Token", "X-XSRF-Token" })
+    /// Cookie attributes for the CSRF cookie.
+    + cookie: CookieOptions (.{})
+    /// Number of random bytes used to generate each token; defaults to 32.
+    + token_bytes: uint (32)
+    /// Exact request paths exempt from CSRF verification.
+    + exempt_paths: Array[String] (.{})
+}
+
+/// Returns the CSRF token associated with `req` by `csrf_middleware`, or `null` if
+/// `csrf_middleware` is not active for this request.
++ fn csrf_token(req: http.Request) ?String {
+    let ctx = active_csrf.get(request_key(req)) ! return null
+    return ctx.token
+}
+
+/// Returns an HTML hidden input element carrying the request's CSRF token:
+/// `<input type="hidden" name="_csrf" value="...">`.
+///
+/// Returns an empty string when `csrf_middleware` is not active for `req`.
++ fn csrf_hidden_input(req: http.Request) String {
+    let ctx = active_csrf.get(request_key(req)) ! return ""
+    return "<input type=\"hidden\" name=\"" + html_escape_attr(ctx.field_name) + "\" value=\"" + html_escape_attr(ctx.token) + "\">"
+}
+
+/// Creates a signed double-submit cookie CSRF protection middleware.
+///
+/// Safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`) pass through and ensure a signed CSRF
+/// token cookie is set on the response. Unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`,
+/// etc.) must submit the matching token in one of `header_names` (`X-CSRF-Token` /
+/// `X-XSRF-Token`) or the form field `field_name` (`_csrf`), verified in constant time,
+/// or receive `403 Forbidden`.
++ fn csrf_middleware(options: ?CsrfOptions (null)) Middleware {
+    let opts = options ?? CsrfOptions {}
+    let secret = opts.secret.bytes > 0 ? opts.secret : crypto.random_bytes(32)
+    let cookie_name = opts.cookie_name
+    let field_name = opts.field_name
+    let token_bytes = opts.token_bytes > 0 ? opts.token_bytes : 32
+    let headers_joined = opts.header_names.join("\n")
+    let exempt_joined = opts.exempt_paths.join("\n")
+    let has_exempt = opts.exempt_paths.length > 0
+    let c_path = opts.cookie.path
+    let c_domain = opts.cookie.domain
+    let has_c_max_age = isset(opts.cookie.max_age)
+    let c_max_age_val: int = opts.cookie.max_age ?? 0
+    let c_http_only = opts.cookie.http_only
+    let c_secure = opts.cookie.secure
+    let c_same_site = opts.cookie.same_site
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let resolved_max_age: ?int = has_c_max_age ? c_max_age_val : null
+        let cookie_opts = CookieOptions {
+            path: c_path
+            domain: c_domain
+            max_age: resolved_max_age
+            http_only: c_http_only
+            secure: c_secure
+            same_site: c_same_site
+        }
+
+        let token = ""
+        let has_valid_cookie = false
+        let raw_cookie = req.cookie(cookie_name) !? ""
+        if raw_cookie.bytes > 0 {
+            let verified = verify_cookie(raw_cookie, secret) !? null
+            if isset(verified) && verified.bytes > 0 {
+                token = verified
+                has_valid_cookie = true
+            }
+        }
+        if !has_valid_cookie {
+            token = random_token(token_bytes)
+        }
+
+        let is_exempt = has_exempt && path_in_list(req.path, exempt_joined)
+        if !is_exempt && !is_safe_method(req.method) {
+            if !has_valid_cookie {
+                return http.Response.text("Forbidden: missing or invalid CSRF cookie", 403)
+            }
+            let submitted = extract_csrf_token(req, headers_joined, field_name)
+            if submitted.bytes == 0 || !crypto.constant_time_equals(submitted, token) {
+                return http.Response.text("Forbidden: invalid CSRF token", 403)
+            }
+        }
+
+        let rkey = request_key(req)
+        active_csrf.set(rkey, CsrfContext { token: token, field_name: field_name })
+        defer active_csrf.remove(rkey)
+
+        let res = next(req)
+        if !has_valid_cookie {
+            let signed = sign_cookie(token, secret) ! return res
+            set_cookie(res, cookie_name, signed, cookie_opts)
+        }
+        return res
+    }
+}
+
+fn is_safe_method(method: String) bool {
+    let m = method.upper()
+    return m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "TRACE"
+}
+
+fn path_in_list(path: String, joined: String) bool {
+    each joined.split("\n") as p {
+        if p.bytes > 0 && p == path : return true
+    }
+    return false
+}
+
+fn extract_csrf_token(req: http.Request, headers_joined: String, field_name: String) String {
+    if headers_joined.bytes > 0 {
+        each headers_joined.split("\n") as hname {
+            if hname.bytes == 0 : continue
+            let val = req.header(hname) !? ""
+            if val.bytes > 0 : return val
+        }
+    }
+    if field_name.bytes > 0 {
+        let form = req.form()
+        let val = form.get(field_name) !? ""
+        if val.bytes > 0 : return val
+    }
+    return ""
+}
+
+fn html_escape_attr(text: String) String {
+    let out = ByteBuffer.new(text.bytes)
+    each text as ch {
+        if ch == '&' : out.write("&amp;")
+        else if ch == '"' : out.write("&quot;")
+        else if ch == '\'' : out.write("&#39;")
+        else if ch == '<' : out.write("&lt;")
+        else if ch == '>' : out.write("&gt;")
+        else : out.write_byte(ch)
+    }
+    return out.into_string()
+}

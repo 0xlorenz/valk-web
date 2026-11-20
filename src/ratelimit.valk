@@ -1,0 +1,201 @@
+use valk.core
+use valk.http
+use valk.time
+
+value RATELIMIT_CLEANUP_INTERVAL (256)
+
+/// Configuration for `rate_limit_middleware`.
++ class RateLimitOptions {
+    /// Maximum number of requests allowed per key in each window; defaults to 100.
+    + max_requests: uint (100)
+    /// Window length in seconds; defaults to 60. Ignored when `window_ms` is set.
+    + window_seconds: uint (60)
+    /// Optional window length in milliseconds (overrides `window_seconds` when set).
+    + window_ms: ?uint (null)
+    /// Optional custom key extractor; defaults to the client's IP address.
+    + key_fn: ?atomic fn(http.Request)(String) (null)
+    /// When true and no `key_fn` is set, uses the first IP in `X-Forwarded-For` before
+    /// falling back to `req.peer_address`.
+    + trust_proxy: bool (false)
+    /// Response body sent when the limit is exceeded; defaults to `"Too Many Requests"`.
+    + message: String ("Too Many Requests")
+    /// HTTP status code sent when the limit is exceeded; defaults to `429`.
+    + status_code: u16 (429)
+}
+
+/// Outcome of a single `RateLimiter.check` call.
++ class RateLimitResult {
+    /// True when the request is within the allowed quota.
+    + allowed: bool
+    /// Configured maximum requests per window.
+    + limit: uint
+    /// Remaining requests in the current window.
+    + remaining: uint
+    /// Seconds to wait before retrying (0 when allowed, at least 1 when blocked).
+    + retry_after_seconds: uint
+    /// Unix timestamp (seconds) when the current window resets.
+    + reset_unix_seconds: uint
+}
+
+class RateLimitBucket {
+    window_start_ms: uint
+    count: uint
+}
+
+class RateLimiterState {
+    buckets: HashMap[String, RateLimitBucket] (.new())
+    ops: uint (0)
+
+    fn purge_expired(now_mono: uint, window_ms: uint) uint {
+        let expired = Array[String].new()
+        each this.buckets as b, k {
+            if now_mono >= b.window_start_ms + window_ms {
+                expired.append(k)
+            }
+        }
+        each expired as k : this.buckets.remove(k)
+        return expired.length
+    }
+}
+
+/// Thread-safe in-memory fixed-window rate limiter.
++ class RateLimiter $atomic {
+    - state: core.Lock[RateLimiterState]
+    - max_requests: uint
+    - window_ms: uint
+
+    /// Creates a rate limiter allowing `max_requests` requests per `window_ms` milliseconds.
+    + static fn new(max_requests: uint, window_ms: uint) SELF {
+        return SELF {
+            state: core.Lock[RateLimiterState].new(RateLimiterState {}) ! panic("Failed to initialize RateLimiter lock")
+            max_requests: max_requests
+            window_ms: window_ms > 0 ? window_ms : 1000
+        }
+    }
+
+    /// Consumes one unit of quota for `key` and returns the resulting allowance and headers info.
+    + fn check(key: String) RateLimitResult @threadsafe {
+        let now_mono = time.mono_ms()
+        let now_unix_ms = time.unix_ms()
+        let window_ms = this.window_ms
+        let max_req = this.max_requests
+
+        lock this.state as s {
+            s.ops++
+            if s.ops >= RATELIMIT_CLEANUP_INTERVAL {
+                s.ops = 0
+                s.purge_expired(now_mono, window_ms)
+            }
+
+            let bucket = s.buckets.get(key) !? null
+            if !isset(bucket) || now_mono >= bucket.window_start_ms + window_ms {
+                let allowed = max_req > 0
+                let count: uint = allowed ? 1 : 0
+                s.buckets.set(key, RateLimitBucket { window_start_ms: now_mono, count: count })
+                let reset_unix = (now_unix_ms + window_ms + 999) / 1000
+                return RateLimitResult {
+                    allowed: allowed
+                    limit: max_req
+                    remaining: allowed ? max_req - 1 : 0
+                    retry_after_seconds: allowed ? 0 : ceil_seconds(window_ms)
+                    reset_unix_seconds: reset_unix
+                }
+            }
+
+            let remaining_ms = (bucket.window_start_ms + window_ms) - now_mono
+            let reset_unix = (now_unix_ms + remaining_ms + 999) / 1000
+            if bucket.count < max_req {
+                bucket.count++
+                return RateLimitResult {
+                    allowed: true
+                    limit: max_req
+                    remaining: max_req - bucket.count
+                    retry_after_seconds: 0
+                    reset_unix_seconds: reset_unix
+                }
+            }
+
+            return RateLimitResult {
+                allowed: false
+                limit: max_req
+                remaining: 0
+                retry_after_seconds: ceil_seconds(remaining_ms)
+                reset_unix_seconds: reset_unix
+            }
+        }
+    }
+
+    /// Resets the counter for `key`.
+    + fn reset(key: String) @threadsafe {
+        lock this.state as s {
+            s.buckets.remove(key)
+        }
+    }
+
+    /// Clears all tracked keys.
+    + fn clear() @threadsafe {
+        lock this.state as s {
+            s.buckets.clear()
+        }
+    }
+
+    /// Removes expired buckets and returns how many were removed.
+    + fn cleanup() uint @threadsafe {
+        let now_mono = time.mono_ms()
+        let window_ms = this.window_ms
+        lock this.state as s {
+            return s.purge_expired(now_mono, window_ms)
+        }
+    }
+}
+
+fn ceil_seconds(ms: uint) uint {
+    let secs = (ms + 999) / 1000
+    return secs > 0 ? secs : 1
+}
+
+fn default_client_key(req: http.Request, trust_proxy: bool) String {
+    if trust_proxy {
+        let xff = req.header("x-forwarded-for") !? ""
+        if xff.bytes > 0 {
+            let first, _ = split_first_byte(xff, ',') !? (xff, "")
+            let trimmed = first.trim(" ")
+            if trimmed.bytes > 0 : return trimmed
+        }
+    }
+    return req.peer_address.ip()
+}
+
+/// Creates a thread-safe in-memory rate limiter middleware.
+///
+/// Adds `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` to every
+/// response. When a key exceeds `max_requests` in the window, responds with `429 Too Many
+/// Requests` and a `Retry-After` header.
++ fn rate_limit_middleware(options: ?RateLimitOptions (null)) Middleware {
+    let opts = options ?? RateLimitOptions {}
+    let window_ms = opts.window_ms ?? (opts.window_seconds * 1000)
+    let limiter = RateLimiter.new(opts.max_requests, window_ms)
+    let key_fn = opts.key_fn
+    let trust_proxy = opts.trust_proxy
+    let message = opts.message
+    let status_code = opts.status_code
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let key = isset(key_fn) ? key_fn(req) : default_client_key(req, trust_proxy)
+        let result = limiter.check(key)
+        if !result.allowed {
+            let res = http.Response.text(message, status_code)
+            res.set_header("X-RateLimit-Limit", "" + result.limit)
+            res.set_header("X-RateLimit-Remaining", "0")
+            res.set_header("X-RateLimit-Reset", "" + result.reset_unix_seconds)
+            res.set_header("Retry-After", "" + result.retry_after_seconds)
+            return res
+        }
+
+        let res = next(req)
+        res.set_header("X-RateLimit-Limit", "" + result.limit)
+        res.set_header("X-RateLimit-Remaining", "" + result.remaining)
+        res.set_header("X-RateLimit-Reset", "" + result.reset_unix_seconds)
+        return res
+    }
+}

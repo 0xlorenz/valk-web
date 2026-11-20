@@ -1,0 +1,429 @@
+use valk.core
+use valk.http
+use valk.json
+use valk.time
+
+value SESSION_FLASH_PREFIX ("__flash:")
+value SESSION_COOKIE_AAD ("valk-web-session-v1")
+value SESSION_ID_BYTES (32)
+value MEMORY_CLEANUP_INTERVAL (128)
+
+// Thread-local map of in-flight request pointer -> active Session
+global active_sessions: HashMap[uint, Session] (.new())
+
+/// A per-request web session with key-value storage and one-time flash messages.
+///
+/// Mutating methods automatically mark `dirty = true` so `session_middleware` knows to
+/// persist changes and send an updated `Set-Cookie` header when needed.
++ class Session {
+    /// The session identifier.
+    + id: String
+    /// Underlying key-value store.
+    + data: Map[String] (.{})
+    /// True when the session has been modified and must be saved.
+    + dirty: bool (false)
+    /// True when `destroy` has been called; the middleware deletes the session and clears its cookie.
+    + destroyed: bool (false)
+    /// True when no existing session was loaded for this request.
+    + is_new: bool (true)
+    -+ regenerated: bool (false)
+    -+ old_id: ?String (null)
+
+    /// Creates a new empty session with a random cryptographically secure ID.
+    + static fn new(id: ?String (null)) SELF {
+        return SELF {
+            id: id ?? random_token(SESSION_ID_BYTES)
+            data: Map[String].new()
+            is_new: true
+        }
+    }
+
+    /// Returns the value stored under `key`, or `null` when absent.
+    + fn get(key: String) ?String {
+        return this.data.get(key) !? null
+    }
+
+    /// Stores `value` under `key` and marks the session dirty.
+    + fn set(key: String, value: String) {
+        this.data.set(key, value)
+        this.dirty = true
+    }
+
+    /// Removes `key` from the session and marks it dirty if the key existed.
+    + fn remove(key: String) {
+        if this.data.has(key) {
+            this.data.remove(key)
+            this.dirty = true
+        }
+    }
+
+    /// Returns whether `key` exists in the session.
+    + fn has(key: String) bool {
+        return this.data.has(key)
+    }
+
+    /// Removes all keys and flash messages from the session and marks it dirty.
+    + fn clear() {
+        if this.data.length > 0 {
+            this.data.clear()
+            this.dirty = true
+        }
+    }
+
+    /// Marks the session for deletion and clears its data.
+    ///
+    /// `session_middleware` removes the session from its store and sends an expired cookie.
+    + fn destroy() {
+        this.data.clear()
+        this.destroyed = true
+        this.dirty = true
+    }
+
+    /// Assigns a fresh random session ID while preserving session data.
+    ///
+    /// Call after login or privilege changes to prevent session fixation; the middleware
+    /// deletes the previous session ID from the store and writes a new cookie.
+    + fn regenerate_id() String {
+        if !this.is_new && !isset(this.old_id) {
+            this.old_id = this.id
+        }
+        this.id = random_token(SESSION_ID_BYTES)
+        this.regenerated = true
+        this.dirty = true
+        return this.id
+    }
+
+    /// Stores a one-time flash message under `key`.
+    + fn flash(key: String, value: String) {
+        this.data.set(SESSION_FLASH_PREFIX + key, value)
+        this.dirty = true
+    }
+
+    /// Reads and immediately removes the flash message stored under `key`.
+    ///
+    /// Returns `null` when no flash message exists for `key`.
+    + fn get_flash(key: String) ?String {
+        let full_key = SESSION_FLASH_PREFIX + key
+        let val = this.data.get(full_key) ! return null
+        this.data.remove(full_key)
+        this.dirty = true
+        return val
+    }
+
+    /// Reads and immediately removes all pending flash messages.
+    + fn flashes() Map[String] {
+        let result = Map[String].new()
+        let to_remove = Array[String].new()
+        each this.data as val, k {
+            if k.starts_with(SESSION_FLASH_PREFIX) {
+                let name = k.range(SESSION_FLASH_PREFIX.bytes, k.bytes - SESSION_FLASH_PREFIX.bytes)
+                result.set(name, val)
+                to_remove.append(k)
+            }
+        }
+        if to_remove.length > 0 {
+            each to_remove as k : this.data.remove(k)
+            this.dirty = true
+        }
+        return result
+    }
+}
+
+/// Pluggable backend interface for storing server-side sessions.
+///
+/// Implement this interface on an `$atomic` class with `@threadsafe` methods (for example
+/// backed by `core.Lock`, Redis, or SQLite) to plug custom persistence into `session_middleware`.
++ interface SessionStore {
+    /// Loads session data for `id`, or `null` when missing or expired.
+    + fn load(id: String) ?Map[String];
+    /// Persists `data` under `id` for `ttl_seconds` seconds.
+    + fn save(id: String, data: Map[String], ttl_seconds: uint);
+    /// Deletes the session identified by `id`.
+    + fn delete(id: String);
+}
+
+class MemorySessionEntry {
+    data: Map[String]
+    expires_at_ms: uint
+}
+
+class MemoryStoreState {
+    entries: HashMap[String, MemorySessionEntry] (.new())
+    ops: uint (0)
+
+    fn purge_expired(now: uint) uint {
+        let expired = Array[String].new()
+        each this.entries as entry, id {
+            if entry.expires_at_ms > 0 && now >= entry.expires_at_ms {
+                expired.append(id)
+            }
+        }
+        each expired as id : this.entries.remove(id)
+        return expired.length
+    }
+}
+
+/// Thread-safe in-memory `SessionStore` with automatic expiry cleanup.
++ class MemorySessionStore $atomic is SessionStore {
+    - state: core.Lock[MemoryStoreState]
+
+    /// Creates an empty in-memory session store.
+    + static fn new() SELF {
+        return SELF {
+            state: core.Lock[MemoryStoreState].new(MemoryStoreState {}) ! panic("Failed to initialize MemorySessionStore lock")
+        }
+    }
+
+    /// Loads session data for `id`, returning `null` if absent or expired.
+    + fn load(id: String) ?Map[String] @threadsafe {
+        let now = time.mono_ms()
+        lock this.state as s {
+            let entry = s.entries.get(id) ! return null
+            if entry.expires_at_ms > 0 && now >= entry.expires_at_ms {
+                s.entries.remove(id)
+                return null
+            }
+            let out = Map[String].new()
+            each entry.data as v, k : out.set(k, v)
+            return out
+        }
+    }
+
+    /// Saves a copy of `data` under `id` with lifetime `ttl_seconds`.
+    + fn save(id: String, data: Map[String], ttl_seconds: uint) @threadsafe {
+        let now = time.mono_ms()
+        let expires = ttl_seconds > 0 ? now + ttl_seconds * 1000 : 0
+        let stored = Map[String].new()
+        each data as v, k : stored.set(k, v)
+        lock this.state as s {
+            s.entries.set(id, MemorySessionEntry { data: stored, expires_at_ms: expires })
+            s.ops++
+            if s.ops >= MEMORY_CLEANUP_INTERVAL {
+                s.ops = 0
+                s.purge_expired(now)
+            }
+        }
+    }
+
+    /// Removes session `id` from memory.
+    + fn delete(id: String) @threadsafe {
+        lock this.state as s {
+            s.entries.remove(id)
+        }
+    }
+
+    /// Removes all expired sessions and returns how many were removed.
+    + fn cleanup() uint @threadsafe {
+        let now = time.mono_ms()
+        lock this.state as s {
+            return s.purge_expired(now)
+        }
+    }
+
+    /// Returns the number of currently stored (non-expired) sessions.
+    + fn count() uint @threadsafe {
+        let now = time.mono_ms()
+        lock this.state as s {
+            s.purge_expired(now)
+            return s.entries.length
+        }
+    }
+}
+
+class DecodedCookieSession {
+    id: String
+    data: Map[String]
+}
+
+/// Stateless encrypted cookie `SessionStore` using AES-256-GCM.
+///
+/// Session data is serialized as JSON, sealed with AES-256-GCM, and stored directly inside
+/// the browser cookie so no server-side session storage is required.
++ class CookieSessionStore $atomic is SessionStore {
+    - key: String
+
+    /// Creates a stateless encrypted cookie session store using `key`.
+    ///
+    /// Throws `CookieError.key` when `key` is empty.
+    + static fn new(key: String) SELF !CookieError {
+        if key.bytes == 0 : throw .key { message: "CookieSessionStore key must not be empty" }
+        return SELF { key: key }
+    }
+
+    /// Encrypts `id`, `data`, and expiry (`ttl_seconds`) into a cookie value.
+    + fn encode(id: String, data: Map[String], ttl_seconds: uint) String !CookieError @threadsafe {
+        let root = json.new_object()
+        root.set("id", json.new_string(id))
+        let exp: int = ttl_seconds > 0 ? (time.unix_ms() / 1000 + ttl_seconds).to(int) : 0
+        root.set("exp", json.new_int(exp))
+        let data_obj = json.new_object()
+        each data as v, k : data_obj.set(k, json.new_string(v))
+        root.set("data", json.from(data_obj))
+        return encrypt_cookie(json.encode(root), this.key, SESSION_COOKIE_AAD) !>
+    }
+
+    // Decrypts and verifies a cookie token produced by `encode`, returning `null` if invalid or expired.
+    fn decode_cookie(token: String) ?DecodedCookieSession @threadsafe {
+        let raw = decrypt_cookie(token, this.key, SESSION_COOKIE_AAD) ! return null
+        let val = json.decode(raw) ! return null
+        let exp = val.get_int("exp") !? 0
+        if exp > 0 {
+            let now = (time.unix_ms() / 1000).to(int)
+            if now >= exp : return null
+        }
+        let id = val.get_string("id") !? ""
+        if id.bytes == 0 : return null
+        let data_map = Map[String].new()
+        let obj = val.get_object("data") ! return null
+        each obj as item, k {
+            let sv = item.string_value() ! continue
+            data_map.set(k, sv)
+        }
+        return DecodedCookieSession { id: id, data: data_map }
+    }
+
+    /// Decrypts `token` and returns its session data map, or `null` if invalid or expired.
+    + fn load(id: String) ?Map[String] @threadsafe {
+        let decoded = this.decode_cookie(id) ?! return null
+        return decoded.data
+    }
+
+    /// No-op for stateless cookie sessions; `session_middleware` writes the encrypted cookie.
+    + fn save(id: String, data: Map[String], ttl_seconds: uint) @threadsafe {
+        let _ = id
+        let _ = data
+        let _ = ttl_seconds
+    }
+
+    /// No-op for stateless cookie sessions; `session_middleware` clears the cookie on destroy.
+    + fn delete(id: String) @threadsafe {
+        let _ = id
+    }
+}
+
+/// Configuration for `session_middleware`.
++ class SessionOptions {
+    /// Cookie name used to carry the session ID or encrypted session payload; defaults to `"valk_session"`.
+    + cookie_name: String ("valk_session")
+    /// Session lifetime in seconds; defaults to 86400 (24 hours).
+    + ttl_seconds: uint (86400)
+    /// Optional HMAC secret to sign server-side session ID cookies (ignored by `CookieSessionStore`).
+    + secret: String ("")
+    /// Cookie attributes for the session cookie.
+    + cookie: CookieOptions (.{})
+    /// When true, saves and sets a cookie even for untouched new sessions.
+    + save_uninitialized: bool (false)
+    /// When true, refreshes session expiry and cookie on every request.
+    + rolling: bool (false)
+}
+
+/// Returns the active `Session` attached to `req` by `session_middleware`, or `null` if
+/// `session_middleware` is not active for this request.
++ fn session(req: http.Request) ?Session {
+    return active_sessions.get(request_key(req)) !? null
+}
+
+/// Creates a middleware that loads, exposes (via `session(req)`), and persists sessions
+/// using `store`.
+///
+/// Works with `MemorySessionStore`, `CookieSessionStore`, or any thread-safe `SessionStore`.
++ fn session_middleware(store: $S, options: ?SessionOptions (null)) Middleware {
+    let opts = options ?? SessionOptions {}
+    let cookie_name = opts.cookie_name
+    let ttl_seconds = opts.ttl_seconds
+    let secret = opts.secret
+    let save_uninitialized = opts.save_uninitialized
+    let rolling = opts.rolling
+    let c_path = opts.cookie.path
+    let c_domain = opts.cookie.domain
+    let has_c_max_age = isset(opts.cookie.max_age)
+    let c_max_age_val: int = opts.cookie.max_age ?? 0
+    let c_http_only = opts.cookie.http_only
+    let c_secure = opts.cookie.secure
+    let c_same_site = opts.cookie.same_site
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let resolved_max_age: ?int = has_c_max_age ? c_max_age_val : (ttl_seconds > 0 ? ttl_seconds.to(int) : null)
+        let cookie_opts = CookieOptions {
+            path: c_path
+            domain: c_domain
+            max_age: resolved_max_age
+            http_only: c_http_only
+            secure: c_secure
+            same_site: c_same_site
+        }
+
+        let raw_cookie = req.cookie(cookie_name) !? ""
+        let sess = load_session(store, raw_cookie, secret)
+
+        let rkey = request_key(req)
+        active_sessions.set(rkey, sess)
+        defer active_sessions.remove(rkey)
+
+        let res = next(req)
+        persist_session(store, sess, res, cookie_name, ttl_seconds, secret, save_uninitialized, rolling, cookie_opts)
+        return res
+    }
+}
+
+fn load_session(store: $S, raw_cookie: String, secret: String) Session {
+    if raw_cookie.bytes == 0 : return Session.new()
+    #if S.$nonnull.$is_type_of(CookieSessionStore)
+    let decoded = store.decode_cookie(raw_cookie) ?! return Session.new()
+    return Session {
+        id: decoded.id
+        data: decoded.data
+        is_new: false
+    }
+    #else
+    let sid = raw_cookie
+    if secret.bytes > 0 {
+        sid = verify_cookie(raw_cookie, secret) ! return Session.new()
+    }
+    if sid.bytes == 0 : return Session.new()
+    let loaded = store.load(sid) ?! return Session.new()
+    return Session {
+        id: sid
+        data: loaded
+        is_new: false
+    }
+    #end
+}
+
+fn persist_session(
+    store: $S,
+    sess: Session,
+    res: http.Response,
+    cookie_name: String,
+    ttl_seconds: uint,
+    secret: String,
+    save_uninitialized: bool,
+    rolling: bool,
+    cookie_opts: CookieOptions
+) {
+    if sess.destroyed {
+        #if !S.$nonnull.$is_type_of(CookieSessionStore)
+        let old = sess.old_id
+        if isset(old) : store.delete(old)
+        if !sess.is_new || sess.regenerated : store.delete(sess.id)
+        #end
+        clear_cookie(res, cookie_name, cookie_opts)
+        return
+    }
+
+    let should_save = sess.dirty || (rolling && !sess.is_new) || (save_uninitialized && sess.is_new)
+    if !should_save : return
+
+    #if S.$nonnull.$is_type_of(CookieSessionStore)
+    let token = store.encode(sess.id, sess.data, ttl_seconds) ! return
+    set_cookie(res, cookie_name, token, cookie_opts)
+    #else
+    let old = sess.old_id
+    if isset(old) : store.delete(old)
+    store.save(sess.id, sess.data, ttl_seconds)
+    if sess.is_new || sess.regenerated || rolling {
+        let value = secret.bytes > 0 ? (sign_cookie(sess.id, secret) ! return) : sess.id
+        set_cookie(res, cookie_name, value, cookie_opts)
+    }
+    #end
+}

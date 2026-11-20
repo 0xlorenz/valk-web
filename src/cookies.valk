@@ -1,0 +1,190 @@
+use valk.crypto
+use valk.http
+use valk.time
+
+value COOKIE_ENC_DOMAIN ("valk-web-cookie-enc-v1")
+
+/// Attributes used when formatting or attaching a `Set-Cookie` header.
+///
+/// Defaults follow safe browser settings (`http_only: true`, `secure: true`,
+/// `same_site: "Lax"`, `path: "/"`). Set `secure: false` for local plain-HTTP development.
++ class CookieOptions {
+    /// Cookie `Path` attribute; defaults to `"/"`.
+    + path: String ("/")
+    /// Optional `Domain` attribute.
+    + domain: ?String (null)
+    /// Cookie lifetime in seconds (`Max-Age`); `null` creates a browser session cookie.
+    + max_age: ?int (null)
+    /// Marks the cookie `HttpOnly` so page scripts cannot read it; defaults to `true`.
+    + http_only: bool (true)
+    /// Marks the cookie `Secure` so browsers send it over HTTPS only; defaults to `true`.
+    + secure: bool (true)
+    /// `SameSite` policy: `"Lax"`, `"Strict"`, or `"None"`; defaults to `"Lax"`.
+    + same_site: String ("Lax")
+
+    /// Converts these options with `name` and `value` into a `valk.http.Cookie`.
+    + fn to_http_cookie(name: String, value: String) http.Cookie {
+        let cookie = http.Cookie.new(name, value)
+        cookie.path = this.path
+        cookie.domain = this.domain
+        cookie.max_age = this.max_age
+        cookie.http_only = this.http_only
+        cookie.secure = this.secure
+        cookie.same_site = parse_same_site(this.same_site)
+        return cookie
+    }
+
+    /// Formats a `Set-Cookie` header value for `name` and `value` using these options.
+    + fn format(name: String, value: String) String {
+        return this.to_http_cookie(name, value).to_header()
+    }
+
+    /// Returns a copy of these options.
+    + fn clone() SELF {
+        return SELF {
+            path: this.path
+            domain: this.domain
+            max_age: this.max_age
+            http_only: this.http_only
+            secure: this.secure
+            same_site: this.same_site
+        }
+    }
+}
+
+fn parse_same_site(value: String) http.SameSite {
+    if value.equals_ignore_ascii_case("strict") : return http.SameSite.strict
+    if value.equals_ignore_ascii_case("none") : return http.SameSite.none
+    return http.SameSite.lax
+}
+
+fn derive_encryption_key(key: String) String !CookieError {
+    if key.bytes == 0 : throw .key { message: "Cookie encryption key must not be empty" }
+    return crypto.Hmac.sign(crypto.HashAlgorithm.sha256, COOKIE_ENC_DOMAIN, key)
+}
+
+/// Signs `value` with HMAC-SHA256 using `secret`, returning a cookie-safe base64url token
+/// of the form `<payload>.<signature>`.
+///
+/// Throws `key` when `secret` is empty.
++ fn sign_cookie(value: String, secret: String) String !CookieError {
+    if secret.bytes == 0 : throw .key { message: "Cookie signing secret must not be empty" }
+    let payload = base64url_encode(value)
+    let mac = crypto.Hmac.sign(crypto.HashAlgorithm.sha256, secret, payload)
+    return payload + "." + base64url_encode(mac)
+}
+
+/// Verifies a token produced by `sign_cookie` using constant-time HMAC-SHA256 comparison
+/// and returns the original value.
+///
+/// Throws `key` when `secret` is empty, `invalid` when the format or encoding is malformed,
+/// and `signature` when verification fails.
++ fn verify_cookie(signed: String, secret: String) String !CookieError {
+    if secret.bytes == 0 : throw .key { message: "Cookie signing secret must not be empty" }
+    let payload_b64, sig_b64 = split_first_byte(signed, '.') ! {
+        throw .invalid { message: "Malformed signed cookie" }
+    }
+    if sig_b64.bytes == 0 : throw .invalid { message: "Malformed signed cookie" }
+    let sig = base64url_decode(sig_b64) !>
+    if !crypto.Hmac.verify(crypto.HashAlgorithm.sha256, secret, payload_b64, sig) {
+        throw .signature { message: "Cookie signature verification failed" }
+    }
+    return base64url_decode(payload_b64) !>
+}
+
+/// Encrypts and authenticates `value` with AES-256-GCM using a key derived from `key` and
+/// a fresh random 12-byte nonce, returning a cookie-safe base64url token.
+///
+/// Optional `aad` binds additional authenticated data (such as a cookie name) to the
+/// ciphertext; the exact same `aad` must be passed to `decrypt_cookie`.
+/// Throws `key` when `key` is empty.
++ fn encrypt_cookie(value: String, key: String, aad: String ("")) String !CookieError {
+    let enc_key = derive_encryption_key(key) !>
+    let sealed = crypto.seal(enc_key, value, aad) ! {
+        throw .decrypt { message: "Failed to encrypt cookie value" }
+    }
+    return base64url_encode(sealed)
+}
+
+/// Decrypts and verifies a token produced by `encrypt_cookie`.
+///
+/// Throws `key` when `key` is empty, `invalid` when the token is not valid base64url,
+/// and `decrypt` when the authentication tag, key, or `aad` does not match.
++ fn decrypt_cookie(token: String, key: String, aad: String ("")) String !CookieError {
+    let enc_key = derive_encryption_key(key) !>
+    let sealed = base64url_decode(token) !>
+    return crypto.unseal(enc_key, sealed, aad) ! {
+        throw .decrypt { message: "Failed to decrypt or authenticate cookie" }
+    }
+}
+
+/// Formats a `Set-Cookie` header value for `name` and `value` with `options`.
++ fn format_set_cookie(name: String, value: String, options: ?CookieOptions (null)) String {
+    let opts = options ?? CookieOptions {}
+    return opts.format(name, value)
+}
+
+/// Parses a `Cookie` request header string into a `Map[String]` of cookie names to values.
+///
+/// Preserves `=` inside values (such as base64), strips surrounding double quotes, and keeps
+/// the first occurrence when a name appears more than once.
++ fn parse_cookies(header: String) Map[String] {
+    let result = Map[String].new()
+    if header.bytes == 0 : return result
+    let parts = header.split(";")
+    each parts as part {
+        let trimmed = part.trim(" ")
+        if trimmed.bytes == 0 : continue
+        let name, value = split_first_byte(trimmed, '=') ! continue
+        let key = name.trim(" ")
+        if key.bytes == 0 || result.has(key) : continue
+        result.set(key, unquote_cookie(value.trim(" ")))
+    }
+    return result
+}
+
+fn unquote_cookie(value: String) String {
+    if value.bytes >= 2 && value[0] == '"' && value[value.bytes - 1] == '"' {
+        return value.range(1, value.bytes - 2)
+    }
+    return value
+}
+
+/// Attaches a `Set-Cookie` header to `res`.
++ fn set_cookie(res: http.Response, name: String, value: String, options: ?CookieOptions (null)) {
+    let opts = options ?? CookieOptions {}
+    res.set_cookie(opts.to_http_cookie(name, value))
+}
+
+/// Expires cookie `name` on `res` using the path, domain, and flags from `options`.
++ fn clear_cookie(res: http.Response, name: String, options: ?CookieOptions (null)) {
+    let opts = options ?? CookieOptions {}
+    let cookie = opts.to_http_cookie(name, "")
+    cookie.max_age = 0
+    cookie.expires = time.DateTime.from_unix_seconds(0) !? null
+    res.set_cookie(cookie)
+}
+
+/// Signs `value` with `secret` and attaches it as cookie `name` on `res`.
++ fn set_signed_cookie(res: http.Response, name: String, value: String, secret: String, options: ?CookieOptions (null)) !CookieError {
+    let token = sign_cookie(value, secret) !>
+    set_cookie(res, name, token, options)
+}
+
+/// Reads and verifies signed cookie `name` from `req`.
++ fn get_signed_cookie(req: http.Request, name: String, secret: String) String !CookieError {
+    let raw = req.cookie(name) ! throw .invalid { message: "Cookie not found" }
+    return verify_cookie(raw, secret) !>
+}
+
+/// Encrypts `value` with `key` (binding `name` as AAD) and attaches it to `res`.
++ fn set_encrypted_cookie(res: http.Response, name: String, value: String, key: String, options: ?CookieOptions (null)) !CookieError {
+    let token = encrypt_cookie(value, key, name) !>
+    set_cookie(res, name, token, options)
+}
+
+/// Reads and decrypts encrypted cookie `name` (with `name` as AAD) from `req`.
++ fn get_encrypted_cookie(req: http.Request, name: String, key: String) String !CookieError {
+    let raw = req.cookie(name) ! throw .invalid { message: "Cookie not found" }
+    return decrypt_cookie(raw, key, name) !>
+}

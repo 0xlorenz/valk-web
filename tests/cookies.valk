@@ -1,0 +1,210 @@
+use web
+use valk.http
+
+test "Cookies: sign and verify round-trip and edge cases" {
+    let secret = "super-secret-signing-key-2026"
+
+    let signed = web.sign_cookie("user=alice; role=admin \"quoted\" & utf8: café", secret) !!
+    assert(signed.contains("."))
+    assert(!signed.contains(";") && !signed.contains(" ") && !signed.contains("="))
+    assert(web.verify_cookie(signed, secret) !! == "user=alice; role=admin \"quoted\" & utf8: café")
+
+    // Empty value round-trips cleanly
+    let empty_signed = web.sign_cookie("", secret) !!
+    assert(web.verify_cookie(empty_signed, secret) !! == "")
+}
+
+test "Cookies: verify rejects tampered payload, tampered signature, wrong secret, and malformed input" {
+    let secret = "cookie-secret-1"
+    let signed = web.sign_cookie("user-42", secret) !!
+
+    // Wrong secret -> signature error
+    let wrong_secret_err = false
+    web.verify_cookie(signed, "other-secret") ! {
+        if error_is(E.code, signature) : wrong_secret_err = true
+    }
+    assert(wrong_secret_err)
+
+    // Tampered payload -> signature error
+    let tampered_payload = "A" + signed.range(1, signed.bytes - 1)
+    let tamper_payload_err = false
+    web.verify_cookie(tampered_payload, secret) ! {
+        if error_is(E.code, signature) : tamper_payload_err = true
+    }
+    assert(tamper_payload_err)
+
+    // Tampered signature -> signature error
+    let last = signed[signed.bytes - 1]
+    let flip = last == 'A' ? "B" : "A"
+    let tampered_sig = signed.range(0, signed.bytes - 1) + flip
+    let tamper_sig_err = false
+    web.verify_cookie(tampered_sig, secret) ! {
+        if error_is(E.code, signature) || error_is(E.code, invalid) : tamper_sig_err = true
+    }
+    assert(tamper_sig_err)
+
+    // Malformed without dot -> invalid
+    let malformed_err = false
+    web.verify_cookie("nodothere", secret) ! {
+        if error_is(E.code, invalid) : malformed_err = true
+    }
+    assert(malformed_err)
+
+    // Empty secret -> key
+    let empty_key_err = false
+    web.sign_cookie("abc", "") ! {
+        if error_is(E.code, key) : empty_key_err = true
+    }
+    assert(empty_key_err)
+}
+
+test "Cookies: encrypt and decrypt round-trip, nonce randomness, AAD, and tamper rejection" {
+    let key = "encryption-master-key-for-tests"
+    let plaintext = "{\"user\":\"alice\",\"roles\":[\"admin\",\"editor\"]}"
+
+    let tok1 = web.encrypt_cookie(plaintext, key) !!
+    let tok2 = web.encrypt_cookie(plaintext, key) !!
+    // Random nonces ensure identical plaintexts produce distinct ciphertexts
+    assert(tok1 != tok2)
+    assert(web.decrypt_cookie(tok1, key) !! == plaintext)
+    assert(web.decrypt_cookie(tok2, key) !! == plaintext)
+
+    // Empty plaintext round-trips
+    let empty_tok = web.encrypt_cookie("", key) !!
+    assert(web.decrypt_cookie(empty_tok, key) !! == "")
+
+    // AAD binding
+    let bound = web.encrypt_cookie("secret-val", key, "session_cookie") !!
+    assert(web.decrypt_cookie(bound, key, "session_cookie") !! == "secret-val")
+    let aad_err = false
+    web.decrypt_cookie(bound, key, "other_cookie") ! {
+        if error_is(E.code, decrypt) : aad_err = true
+    }
+    assert(aad_err)
+
+    // Wrong key -> decrypt error
+    let wrong_key_err = false
+    web.decrypt_cookie(tok1, "wrong-key") ! {
+        if error_is(E.code, decrypt) : wrong_key_err = true
+    }
+    assert(wrong_key_err)
+
+    // Tampered token -> decrypt or invalid error
+    let ch = tok1[5] == 'a' ? "b" : "a"
+    let tampered = tok1.range(0, 5) + ch + tok1.range(6, tok1.bytes - 6)
+    let tampered_err = false
+    web.decrypt_cookie(tampered, key) ! {
+        if error_is(E.code, decrypt) || error_is(E.code, invalid) : tampered_err = true
+    }
+    assert(tampered_err)
+
+    // Invalid base64url -> invalid error
+    let bad_b64_err = false
+    web.decrypt_cookie("not!valid@base64url", key) ! {
+        if error_is(E.code, invalid) : bad_b64_err = true
+    }
+    assert(bad_b64_err)
+
+    // Empty key -> key error
+    let empty_key_err = false
+    web.encrypt_cookie("x", "") ! {
+        if error_is(E.code, key) : empty_key_err = true
+    }
+    assert(empty_key_err)
+}
+
+test "Cookies: format_set_cookie and parse_cookies" {
+    let def_header = web.format_set_cookie("sid", "abc123")
+    assert(def_header == "sid=abc123; Path=/; Secure; HttpOnly; SameSite=Lax")
+
+    let custom = web.format_set_cookie("pref", "dark", web.CookieOptions {
+        path: "/app"
+        domain: "example.com"
+        max_age: 3600
+        http_only: false
+        secure: false
+        same_site: "Strict"
+    })
+    assert(custom.contains("pref=dark"))
+    assert(custom.contains("Path=/app"))
+    assert(custom.contains("Domain=example.com"))
+    assert(custom.contains("Max-Age=3600"))
+    assert(!custom.contains("HttpOnly"))
+    assert(!custom.contains("Secure"))
+    assert(custom.contains("SameSite=Strict"))
+
+    let none_site = web.format_set_cookie("cross", "1", web.CookieOptions { same_site: "None" })
+    assert(none_site.contains("SameSite=None"))
+
+    let parsed = web.parse_cookies("a=1; b=two=three; c=\"quoted val\"; a=duplicate; badsegment; =empty")
+    assert(parsed.get("a") !! == "1")
+    assert(parsed.get("b") !! == "two=three")
+    assert(parsed.get("c") !! == "quoted val")
+    assert(!parsed.has("badsegment"))
+    assert(parsed.length == 3)
+}
+
+test "Cookies HTTP: signed and encrypted cookies with tamper rejection" {
+    let port: u16 = 19810
+    let secret = "http-cookie-secret"
+    let enc_key = "http-cookie-enc-key"
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        if req.path == "/set" {
+            let res = http.Response.text("set")
+            let opts = web.CookieOptions { secure: false, max_age: 600 }
+            web.set_signed_cookie(res, "sig", "alice", secret, opts) ! return http.Response.empty(500)
+            web.set_encrypted_cookie(res, "enc", "top-secret-42", enc_key, opts) ! return http.Response.empty(500)
+            return res
+        }
+        if req.path == "/read" {
+            let s = web.get_signed_cookie(req, "sig", secret) ! return http.Response.text("bad-sig", 400)
+            let e = web.get_encrypted_cookie(req, "enc", enc_key) ! return http.Response.text("bad-enc", 400)
+            return http.Response.text(s + "|" + e)
+        }
+        if req.path == "/clear" {
+            let res = http.Response.text("cleared")
+            web.clear_cookie(res, "sig", web.CookieOptions { secure: false })
+            return res
+        }
+        return http.Response.empty(404)
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    let r1 = client.get(base + "/set") !!
+    assert(r1.status == 200)
+    // Verify encrypted cookie does not contain plaintext
+    let enc_c = find_cookie(r1, "enc") ?! panic("missing enc cookie")
+    assert(!enc_c.value.contains("top-secret"))
+
+    // Valid round-trip via client cookie jar
+    let r2 = client.get(base + "/read") !!
+    assert(r2.status == 200)
+    assert(r2.body == "alice|top-secret-42")
+
+    // Tampered signed cookie rejected
+    let sig_c = find_cookie(r1, "sig") ?! panic("missing sig cookie")
+    let bad_hdrs = http.Headers { "Cookie" => "sig=tampered." + sig_c.value + "; enc=" + enc_c.value }
+    let r3 = http.get(base + "/read", http.Options { headers: bad_hdrs }) !!
+    assert(r3.status == 400 && r3.body == "bad-sig")
+
+    // Tampered encrypted cookie rejected
+    let bad_enc_hdrs = http.Headers { "Cookie" => "sig=" + sig_c.value + "; enc=tamperedvalue" }
+    let r4 = http.get(base + "/read", http.Options { headers: bad_enc_hdrs }) !!
+    assert(r4.status == 400 && r4.body == "bad-enc")
+
+    // Clear cookie sets Max-Age=0
+    let r5 = client.get(base + "/clear") !!
+    let cleared = find_cookie(r5, "sig") ?! panic("missing cleared cookie")
+    assert((cleared.max_age ?? -1) == 0)
+
+    client.close()
+    server.shutdown()
+    await running !!
+}

@@ -1,0 +1,165 @@
+use web
+use valk.http
+use valk.time
+
+test "RateLimiter: unit window, remaining, block, reset, and expiry" {
+    let limiter = web.RateLimiter.new(2, 120)
+
+    let r1 = limiter.check("ip-1")
+    assert(r1.allowed && r1.limit == 2 && r1.remaining == 1 && r1.retry_after_seconds == 0)
+
+    let r2 = limiter.check("ip-1")
+    assert(r2.allowed && r2.remaining == 0)
+
+    let r3 = limiter.check("ip-1")
+    assert(!r3.allowed && r3.remaining == 0 && r3.retry_after_seconds >= 1)
+
+    // Independent key is unaffected
+    let other = limiter.check("ip-2")
+    assert(other.allowed && other.remaining == 1)
+
+    // Manual reset restores quota immediately
+    limiter.reset("ip-1")
+    assert(limiter.check("ip-1").allowed)
+
+    // Window expiry restores quota and cleanup removes stale entries
+    time.sleep_ms(150)
+    assert(limiter.cleanup() >= 1)
+    let after = limiter.check("ip-1")
+    assert(after.allowed && after.remaining == 1)
+}
+
+test "RateLimit HTTP: headers, 429 enforcement, window reset, and custom key_fn" {
+    let port: u16 = 19820
+
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let _ = req
+        return http.Response.text("ok")
+    })
+    server.add_middleware(web.rate_limit_middleware(web.RateLimitOptions {
+        max_requests: 2
+        window_ms: 150
+        key_fn: fn(req: http.Request) String {
+            return req.header("x-api-key") !? req.peer_address.ip()
+        }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let key_a = http.Options { headers: http.Headers { "X-API-Key" => "key-a" } }
+    let key_b = http.Options { headers: http.Headers { "X-API-Key" => "key-b" } }
+
+    let r1 = http.get(base + "/", key_a) !!
+    assert(r1.status == 200)
+    assert((r1.headers.get("x-ratelimit-limit") !? "") == "2")
+    assert((r1.headers.get("x-ratelimit-remaining") !? "") == "1")
+
+    let r2 = http.get(base + "/", key_a) !!
+    assert(r2.status == 200)
+    assert((r2.headers.get("x-ratelimit-remaining") !? "") == "0")
+
+    let r3 = http.get(base + "/", key_a) !!
+    assert(r3.status == 429)
+    assert(r3.body == "Too Many Requests")
+    assert((r3.headers.get("x-ratelimit-limit") !? "") == "2")
+    assert((r3.headers.get("x-ratelimit-remaining") !? "") == "0")
+    assert(((r3.headers.get("retry-after") !? "0").to_uint() !? 0) >= 1)
+
+    // Different key still allowed
+    let rb = http.get(base + "/", key_b) !!
+    assert(rb.status == 200 && (rb.headers.get("x-ratelimit-remaining") !? "") == "1")
+
+    // Wait for window to roll over
+    time.sleep_ms(180)
+    let r4 = http.get(base + "/", key_a) !!
+    assert(r4.status == 200 && (r4.headers.get("x-ratelimit-remaining") !? "") == "1")
+
+    server.shutdown()
+    await running !!
+}
+
+test "RateLimit HTTP: trust_proxy keys by X-Forwarded-For" {
+    let port: u16 = 19824
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let _ = req
+        return http.Response.text("ok")
+    })
+    server.add_middleware(web.rate_limit_middleware(web.RateLimitOptions {
+        max_requests: 1
+        window_seconds: 60
+        trust_proxy: true
+        message: "Slow down"
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let ip1 = http.Options { headers: http.Headers { "X-Forwarded-For" => "203.0.113.10, 10.0.0.1" } }
+    let ip2 = http.Options { headers: http.Headers { "X-Forwarded-For" => "203.0.113.11" } }
+
+    assert((http.get(base + "/", ip1) !!).status == 200)
+    let blocked = http.get(base + "/", ip1) !!
+    assert(blocked.status == 429 && blocked.body == "Slow down")
+    assert((http.get(base + "/", ip2) !!).status == 200)
+
+    server.shutdown()
+    await running !!
+}
+
+test "Middleware chain + Router integration: full web stack" {
+    let port: u16 = 19821
+    let store = web.MemorySessionStore.new()
+
+    let base_handler: web.Handler = fn(req: http.Request) http.Response {
+        let router = http.Router[web.Handler].new()
+        router.add("GET", "/hello/@name", fn(r: http.Request) http.Response {
+            let sess = web.session(r) ?! return http.Response.empty(500)
+            let name = r.path.range(7, r.path.bytes - 7)
+            sess.set("last", name)
+            let tok = web.csrf_token(r) ?? ""
+            return http.Response.text("hi " + name + " csrf=" + tok)
+        })
+        router.add("POST", "/echo", fn(r: http.Request) http.Response {
+            let sess = web.session(r) ?! return http.Response.empty(500)
+            return http.Response.text((sess.get("last") ?? "none") + ":" + r.body)
+        })
+
+        let route = router.find(req.method, req.path) ! return http.Response.empty(404)
+        return route.handler(req)
+    }
+
+    let wrapped = web.chain(base_handler, .{
+        web.security_headers_middleware()
+        web.cors_middleware(web.CorsOptions { allowed_origins: .{ "https://web.example.com" } })
+        web.rate_limit_middleware(web.RateLimitOptions { max_requests: 20, window_seconds: 60 })
+        web.session_middleware(store, web.SessionOptions { cookie: web.CookieOptions { secure: false } })
+        web.csrf_middleware(web.CsrfOptions { secret: "stack-csrf-secret", cookie: web.CookieOptions { secure: false } })
+    })
+
+    let server = http.Server.new("127.0.0.1", port, wrapped)
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    let r1 = client.get(base + "/hello/valk", http.Options {
+        headers: http.Headers { "Origin" => "https://web.example.com" }
+    }) !!
+    assert(r1.status == 200)
+    assert(r1.body.starts_with("hi valk csrf="))
+    assert((r1.headers.get("x-frame-options") !? "") == "DENY")
+    assert((r1.headers.get("access-control-allow-origin") !? "") == "https://web.example.com")
+    assert((r1.headers.get("x-ratelimit-limit") !? "") == "20")
+
+    let tok = r1.body.range(13, r1.body.bytes - 13)
+    let r2 = client.post(base + "/echo", "ping", http.Options {
+        headers: http.Headers { "X-CSRF-Token" => tok }
+    }) !!
+    assert(r2.status == 200 && r2.body == "valk:ping")
+
+    client.close()
+    server.shutdown()
+    await running !!
+}

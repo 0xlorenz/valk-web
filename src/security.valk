@@ -1,0 +1,170 @@
+use valk.http
+
+/// Configuration for `cors_middleware`.
++ class CorsOptions {
+    /// Allowed origins, or `{ "*" }` to allow any origin.
+    + allowed_origins: Array[String] (.{ "*" })
+    /// Optional predicate that decides whether a given `Origin` header is allowed.
+    ///
+    /// When set, takes precedence over `allowed_origins`.
+    + allow_origin_fn: ?atomic fn(String)(bool) (null)
+    /// HTTP methods allowed on CORS requests.
+    + allowed_methods: Array[String] (.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS" })
+    /// Request headers allowed on CORS preflight requests; when empty, echoes
+    /// `Access-Control-Request-Headers`.
+    + allowed_headers: Array[String] (.{})
+    /// Response headers exposed to browser JavaScript via `Access-Control-Expose-Headers`.
+    + exposed_headers: Array[String] (.{})
+    /// Whether `Access-Control-Allow-Credentials: true` is sent.
+    ///
+    /// When true, the exact matched `Origin` is echoed instead of `"*"`.
+    + allow_credentials: bool (false)
+    /// Optional preflight cache duration in seconds (`Access-Control-Max-Age`).
+    + max_age: ?uint (null)
+}
+
+/// Creates a CORS middleware supporting exact origin lists, `"*"`, custom origin predicates,
+/// credentialed requests, `Vary: Origin`, and automatic `OPTIONS` preflight responses.
++ fn cors_middleware(options: ?CorsOptions (null)) Middleware {
+    let opts = options ?? CorsOptions {}
+    let origins_joined = opts.allowed_origins.join("\n")
+    let has_wildcard = array_contains_exact(opts.allowed_origins, "*")
+    let allow_fn = opts.allow_origin_fn
+    let methods_header = opts.allowed_methods.join(", ")
+    let methods_joined = opts.allowed_methods.join("\n")
+    let headers_header = opts.allowed_headers.join(", ")
+    let exposed_header = opts.exposed_headers.join(", ")
+    let allow_credentials = opts.allow_credentials
+    let has_max_age = isset(opts.max_age)
+    let max_age_val: uint = opts.max_age ?? 0
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let origin = req.header("origin") !? ""
+        let is_preflight = req.method.equals_ignore_ascii_case("OPTIONS") && origin.bytes > 0 && req.headers().has("access-control-request-method")
+
+        if is_preflight {
+            let res = http.Response.empty(204)
+            append_vary(res, "Origin")
+            append_vary(res, "Access-Control-Request-Method")
+            append_vary(res, "Access-Control-Request-Headers")
+
+            let req_method = req.header("access-control-request-method") !? ""
+            let origin_ok = is_origin_allowed(origin, origins_joined, has_wildcard, allow_fn)
+            let method_ok = method_in_list(req_method, methods_joined)
+            if !origin_ok || !method_ok : return res
+
+            let acao = (!allow_credentials && !isset(allow_fn) && has_wildcard) ? "*" : origin
+            res.set_header("Access-Control-Allow-Origin", acao)
+            if methods_header.bytes > 0 : res.set_header("Access-Control-Allow-Methods", methods_header)
+            if headers_header.bytes > 0 {
+                res.set_header("Access-Control-Allow-Headers", headers_header)
+            } else {
+                let req_headers = req.header("access-control-request-headers") !? ""
+                if req_headers.bytes > 0 : res.set_header("Access-Control-Allow-Headers", req_headers)
+            }
+            if allow_credentials : res.set_header("Access-Control-Allow-Credentials", "true")
+            if has_max_age : res.set_header("Access-Control-Max-Age", "" + max_age_val)
+            return res
+        }
+
+        let res = next(req)
+        if origin.bytes == 0 : return res
+
+        append_vary(res, "Origin")
+        if !is_origin_allowed(origin, origins_joined, has_wildcard, allow_fn) : return res
+
+        let acao = (!allow_credentials && !isset(allow_fn) && has_wildcard) ? "*" : origin
+        res.set_header("Access-Control-Allow-Origin", acao)
+        if allow_credentials : res.set_header("Access-Control-Allow-Credentials", "true")
+        if exposed_header.bytes > 0 : res.set_header("Access-Control-Expose-Headers", exposed_header)
+        return res
+    }
+}
+
+fn array_contains_exact(items: Array[String], needle: String) bool {
+    each items as item {
+        if item == needle : return true
+    }
+    return false
+}
+
+fn is_origin_allowed(origin: String, origins_joined: String, has_wildcard: bool, allow_fn: ?atomic fn(String)(bool)) bool {
+    if origin.bytes == 0 : return false
+    if isset(allow_fn) : return allow_fn(origin)
+    if has_wildcard : return true
+    if origins_joined.bytes == 0 : return false
+    each origins_joined.split("\n") as allowed {
+        if allowed.bytes > 0 && allowed == origin : return true
+    }
+    return false
+}
+
+fn method_in_list(method: String, methods_joined: String) bool {
+    if method.bytes == 0 || methods_joined.bytes == 0 : return false
+    each methods_joined.split("\n") as allowed {
+        if allowed.bytes > 0 && allowed.equals_ignore_ascii_case(method) : return true
+    }
+    return false
+}
+
+fn append_vary(res: http.Response, token: String) {
+    let existing = res.headers.get("vary") !? ""
+    if existing.bytes == 0 {
+        res.set_header("Vary", token)
+        return
+    }
+    each existing.split(",") as part {
+        if part.trim(" ").equals_ignore_ascii_case(token) : return
+    }
+    res.set_header("Vary", existing + ", " + token)
+}
+
+/// Configuration for `security_headers_middleware`.
+///
+/// Any field set to `""` omits that header. Existing headers already set by a handler are
+/// preserved so individual routes can override defaults.
++ class SecurityHeaders {
+    /// `X-Content-Type-Options` header value; defaults to `"nosniff"`.
+    + content_type_options: String ("nosniff")
+    /// `X-Frame-Options` header value; defaults to `"DENY"`.
+    + frame_options: String ("DENY")
+    /// `Referrer-Policy` header value; defaults to `"strict-origin-when-cross-origin"`.
+    + referrer_policy: String ("strict-origin-when-cross-origin")
+    /// `Strict-Transport-Security` header value; defaults to `"max-age=31536000; includeSubDomains"`.
+    + strict_transport_security: String ("max-age=31536000; includeSubDomains")
+    /// Optional `Content-Security-Policy` header value; omitted when empty.
+    + content_security_policy: String ("")
+    /// Optional `Permissions-Policy` header value; omitted when empty.
+    + permissions_policy: String ("")
+    /// Optional `Cross-Origin-Opener-Policy` header value; omitted when empty.
+    + cross_origin_opener_policy: String ("")
+}
+
+/// Creates a middleware that sets standard HTTP security headers on every response.
++ fn security_headers_middleware(options: ?SecurityHeaders (null)) Middleware {
+    let opts = options ?? SecurityHeaders {}
+    let cto = opts.content_type_options
+    let fo = opts.frame_options
+    let rp = opts.referrer_policy
+    let hsts = opts.strict_transport_security
+    let csp = opts.content_security_policy
+    let pp = opts.permissions_policy
+    let coop = opts.cross_origin_opener_policy
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let res = next(req)
+        set_header_if_absent(res, "X-Content-Type-Options", cto)
+        set_header_if_absent(res, "X-Frame-Options", fo)
+        set_header_if_absent(res, "Referrer-Policy", rp)
+        set_header_if_absent(res, "Strict-Transport-Security", hsts)
+        set_header_if_absent(res, "Content-Security-Policy", csp)
+        set_header_if_absent(res, "Permissions-Policy", pp)
+        set_header_if_absent(res, "Cross-Origin-Opener-Policy", coop)
+        return res
+    }
+}
+
+fn set_header_if_absent(res: http.Response, name: String, value: String) {
+    if value.bytes == 0 : return
+    if !res.headers.has(name) : res.set_header(name, value)
+}

@@ -1,0 +1,85 @@
+use valk.crypto
+use valk.http
+
+/// Thrown when signing, verifying, encrypting, or decrypting a cookie fails.
+///
+/// - `invalid`: the cookie text is missing, malformed, or not valid base64url.
+/// - `signature`: the HMAC signature does not match the payload and secret.
+/// - `decrypt`: AEAD decryption or authentication tag verification failed.
+/// - `key`: the signing secret or encryption key is empty.
++ error CookieError (invalid, signature, decrypt, key) payload {
+    message: String
+}
+
+/// A thread-safe HTTP request handler compatible with `valk.http.Server`.
++ type Handler (atomic fn(http.Request)(http.Response))
+
+/// A thread-safe HTTP middleware compatible with `valk.http.Server.add_middleware`.
++ type Middleware (atomic fn(http.Request, Handler)(http.Response))
+
+/// Wraps `handler` with a single `middleware`, returning a new `Handler`.
+///
+/// Useful for applying middleware to individual `valk.http.Router` routes.
++ fn apply(middleware: Middleware, handler: Handler) Handler {
+    return fn(req: http.Request) http.Response {
+        return middleware(req, handler)
+    }
+}
+
+/// Wraps `handler` in `middlewares`, with the first middleware running outermost.
++ fn chain(handler: Handler, middlewares: Array[Middleware]) Handler {
+    let current = handler
+    let i = middlewares.length
+    while i > 0 {
+        i--
+        let mw = middlewares.get(i) ! break
+        current = apply(mw, current)
+    }
+    return current
+}
+
+// Per-request pointer identity, valid for the lifetime of the in-flight handler call
+fn request_key(req: http.Request) uint {
+    return req.@cast(uint)
+}
+
+fn base64url_encode(data: String) String {
+    let text = crypto.base64_encode(data)
+    let out = ByteBuffer.new(text.bytes)
+    each text as ch {
+        if ch == '=' : continue
+        if ch == '+' : out.write_byte('-')
+        else if ch == '/' : out.write_byte('_')
+        else : out.write_byte(ch)
+    }
+    return out.into_string()
+}
+
+fn base64url_decode(text: String) String !CookieError {
+    let out = ByteBuffer.new(text.bytes + 4)
+    let padding: uint = 0
+    each text as ch {
+        if padding > 0 && ch != '=' : throw .invalid { message: "Invalid base64url encoding" }
+        if ch == '-' : out.write_byte('+')
+        else if ch == '_' : out.write_byte('/')
+        else if ch == '=' : padding++
+        else if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') : out.write_byte(ch)
+        else : throw .invalid { message: "Invalid base64url encoding" }
+    }
+    if padding > 2 : throw .invalid { message: "Invalid base64url encoding" }
+    while out.length % 4 != 0 : out.write_byte('=')
+    return crypto.base64_decode(out) ! {
+        throw .invalid { message: "Invalid base64url encoding" }
+    }
+}
+
+fn random_token(num_bytes: uint) String {
+    return base64url_encode(crypto.random_bytes(num_bytes))
+}
+
+fn split_first_byte(text: String, sep: u8) (String, String) !LookupError {
+    let idx = text.index_of_byte(sep) !>
+    let left = text.range(0, idx)
+    let right = text.range(idx + 1, text.bytes - idx - 1)
+    return (left, right)
+}

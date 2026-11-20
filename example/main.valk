@@ -1,0 +1,94 @@
+use web
+use valk.http
+use valk.net
+use valk.time
+
+fn main() {
+    let port: u16 = 19890
+    let store = web.MemorySessionStore.new()
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let sess = web.session(req) ?! return http.Response.empty(500)
+
+        if req.method == "GET" && req.path == "/" {
+            let user = sess.get("user") ?? "guest"
+            let flash = sess.get_flash("notice") ?? ""
+            let form = "<form method=\"POST\" action=\"/login\">" + web.csrf_hidden_input(req) + "</form>"
+            return http.Response.html("user=" + user + "; flash=" + flash + "; " + form)
+        }
+
+        if req.method == "POST" && req.path == "/login" {
+            let name = req.form().get("name") !? "alice"
+            sess.regenerate_id()
+            sess.set("user", name)
+            sess.flash("notice", "Signed in as " + name)
+            return http.Response.text("ok")
+        }
+
+        return http.Response.text("Not Found", 404)
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.security_headers_middleware())
+    server.add_middleware(web.cors_middleware(web.CorsOptions {
+        allowed_origins: .{ "https://app.example.com" }
+    }))
+    server.add_middleware(web.rate_limit_middleware(web.RateLimitOptions {
+        max_requests: 60
+        window_seconds: 60
+    }))
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        secret: "example-session-secret"
+        cookie: web.CookieOptions { secure: false }
+    }))
+    server.add_middleware(web.csrf_middleware(web.CsrfOptions {
+        secret: "example-csrf-secret"
+        cookie: web.CookieOptions { secure: false }
+    }))
+
+    let running = co server.start(1)
+    let i: uint = 0
+    while i < 50 {
+        let c = net.tcp_client("127.0.0.1", port) ! {
+            time.sleep_ms(10)
+            i++
+            continue
+        }
+        c.close() _
+        break
+    }
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    // 1. Visit home page to receive CSRF token & security/CORS headers
+    let home = client.get(base + "/", http.Options {
+        headers: http.Headers { "Origin" => "https://app.example.com" }
+    }) !!
+    println("GET / -> " + home.status + " | " + home.body)
+    println("X-Frame-Options: " + (home.headers.get("x-frame-options") !? ""))
+    println("Access-Control-Allow-Origin: " + (home.headers.get("access-control-allow-origin") !? ""))
+
+    // Extract CSRF token from hidden input
+    let marker = "value=\""
+    let start = (home.body.index_of(marker) !!) + marker.bytes
+    let end = home.body.index_of("\"", start) !!
+    let csrf = home.body.range(start, end - start)
+
+    // 2. POST /login with CSRF token
+    let login = client.post(base + "/login", "_csrf=" + csrf + "&name=alice", http.Options {
+        headers: http.Headers { "Content-Type" => "application/x-www-form-urlencoded" }
+    }) !!
+    println("POST /login -> " + login.status + " | " + login.body)
+
+    // 3. Visit home page again: session persists and flash is displayed once
+    let after = client.get(base + "/") !!
+    println("GET / (after login) -> " + after.body)
+
+    let next = client.get(base + "/") !!
+    println("GET / (flash cleared) -> " + next.body)
+
+    client.close()
+    server.shutdown()
+    await running !!
+}

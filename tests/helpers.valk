@@ -1,0 +1,32 @@
+use valk.http
+use valk.net
+use valk.time
+
+fn wait_for_port(port: u16) {
+    let i: uint = 0
+    while i < 100 {
+        let con = net.tcp_client("127.0.0.1", port) ! {
+            time.sleep_ms(10)
+            i++
+            continue
+        }
+        con.close() _
+        return
+    }
+    panic("Test server on port " + port + " did not start in time")
+}
+
+fn cookie_header_from_response(res: http.ClientResponse) String {
+    let parts = Array[String].new()
+    each res.cookies() as c {
+        parts.append(c.name + "=" + c.value)
+    }
+    return parts.join("; ")
+}
+
+fn find_cookie(res: http.ClientResponse, name: String) ?http.Cookie {
+    each res.cookies() as c {
+        if c.name == name : return c
+    }
+    return null
+}
