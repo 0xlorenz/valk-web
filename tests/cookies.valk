@@ -21,7 +21,7 @@ test "Cookies: verify rejects tampered payload, tampered signature, wrong secret
     // Wrong secret -> signature error
     let wrong_secret_err = false
     web.verify_cookie(signed, "other-secret") ! {
-        if error_is(E.code, signature) : wrong_secret_err = true
+        if E is .signature : wrong_secret_err = true
     }
     assert(wrong_secret_err)
 
@@ -29,7 +29,7 @@ test "Cookies: verify rejects tampered payload, tampered signature, wrong secret
     let tampered_payload = "A" + signed.range(1, signed.bytes - 1)
     let tamper_payload_err = false
     web.verify_cookie(tampered_payload, secret) ! {
-        if error_is(E.code, signature) : tamper_payload_err = true
+        if E is .signature : tamper_payload_err = true
     }
     assert(tamper_payload_err)
 
@@ -39,21 +39,21 @@ test "Cookies: verify rejects tampered payload, tampered signature, wrong secret
     let tampered_sig = signed.range(0, signed.bytes - 1) + flip
     let tamper_sig_err = false
     web.verify_cookie(tampered_sig, secret) ! {
-        if error_is(E.code, signature) || error_is(E.code, invalid) : tamper_sig_err = true
+        if E is .signature || E is .invalid : tamper_sig_err = true
     }
     assert(tamper_sig_err)
 
     // Malformed without dot -> invalid
     let malformed_err = false
     web.verify_cookie("nodothere", secret) ! {
-        if error_is(E.code, invalid) : malformed_err = true
+        if E is .invalid : malformed_err = true
     }
     assert(malformed_err)
 
     // Empty secret -> key
     let empty_key_err = false
     web.sign_cookie("abc", "") ! {
-        if error_is(E.code, key) : empty_key_err = true
+        if E is .key : empty_key_err = true
     }
     assert(empty_key_err)
 }
@@ -78,14 +78,14 @@ test "Cookies: encrypt and decrypt round-trip, nonce randomness, AAD, and tamper
     assert(web.decrypt_cookie(bound, key, "session_cookie") !! == "secret-val")
     let aad_err = false
     web.decrypt_cookie(bound, key, "other_cookie") ! {
-        if error_is(E.code, decrypt) : aad_err = true
+        if E is .decrypt : aad_err = true
     }
     assert(aad_err)
 
     // Wrong key -> decrypt error
     let wrong_key_err = false
     web.decrypt_cookie(tok1, "wrong-key") ! {
-        if error_is(E.code, decrypt) : wrong_key_err = true
+        if E is .decrypt : wrong_key_err = true
     }
     assert(wrong_key_err)
 
@@ -94,21 +94,21 @@ test "Cookies: encrypt and decrypt round-trip, nonce randomness, AAD, and tamper
     let tampered = tok1.range(0, 5) + ch + tok1.range(6, tok1.bytes - 6)
     let tampered_err = false
     web.decrypt_cookie(tampered, key) ! {
-        if error_is(E.code, decrypt) || error_is(E.code, invalid) : tampered_err = true
+        if E is .decrypt || E is .invalid : tampered_err = true
     }
     assert(tampered_err)
 
     // Invalid base64url -> invalid error
     let bad_b64_err = false
     web.decrypt_cookie("not!valid@base64url", key) ! {
-        if error_is(E.code, invalid) : bad_b64_err = true
+        if E is .invalid : bad_b64_err = true
     }
     assert(bad_b64_err)
 
     // Empty key -> key error
     let empty_key_err = false
     web.encrypt_cookie("x", "") ! {
-        if error_is(E.code, key) : empty_key_err = true
+        if E is .key : empty_key_err = true
     }
     assert(empty_key_err)
 }

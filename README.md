@@ -2,7 +2,7 @@
 
 Web-application middleware and utilities for [Valk](https://valk-lang.dev) built on `valk.http` and `valk.crypto`: signed and encrypted cookies, pluggable sessions with flash messages, CSRF protection, CORS, security headers, and rate limiting. Purely written in Valk, with no external dependencies.
 
-Requires Valk 0.8.10 or newer.
+Requires Valk 0.9.1 or newer.
 
 ## Install
 

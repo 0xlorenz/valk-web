@@ -14,13 +14,6 @@ type Handler (atomic fn(Request)(Response))
 type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 ```
 
-## Errors for 'main'
-
-```js
-// Thrown when signing, verifying, encrypting, or decrypting a cookie fails.
-+ error CookieError (invalid, signature, decrypt, key) payload { message: String }
-```
-
 ## Functions for 'main'
 
 ```js
@@ -71,6 +64,20 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 ```
 
 ## Classes for 'main'
+
+```js
+// Thrown when signing, verifying, encrypting, or decrypting a cookie fails.
++ union CookieError {
+    invalid(String)
+    signature(String)
+    decrypt(String)
+    key(String)
+
+    // Returns the error description carried by any variant.
+    + get message: String
+    + fn to_string() String
+}
+```
 
 ```js
 // Attributes used when formatting or attaching a `Set-Cookie` header.

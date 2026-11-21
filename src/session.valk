@@ -246,7 +246,7 @@ class DecodedCookieSession {
     ///
     /// Throws `CookieError.key` when `key` is empty.
     + static fn new(key: String) SELF !CookieError {
-        if key.bytes == 0 : throw .key { message: "CookieSessionStore key must not be empty" }
+        if key.bytes == 0 : throw .key("CookieSessionStore key must not be empty")
         return SELF { key: key }
     }
 

@@ -3,12 +3,29 @@ use valk.http
 
 /// Thrown when signing, verifying, encrypting, or decrypting a cookie fails.
 ///
-/// - `invalid`: the cookie text is missing, malformed, or not valid base64url.
-/// - `signature`: the HMAC signature does not match the payload and secret.
-/// - `decrypt`: AEAD decryption or authentication tag verification failed.
-/// - `key`: the signing secret or encryption key is empty.
-+ error CookieError (invalid, signature, decrypt, key) payload {
-    message: String
+/// - `invalid(message)`: the cookie text is missing, malformed, or not valid base64url.
+/// - `signature(message)`: the HMAC signature does not match the payload and secret.
+/// - `decrypt(message)`: AEAD decryption or authentication tag verification failed.
+/// - `key(message)`: the signing secret or encryption key is empty.
++ union CookieError {
+    invalid(String)
+    signature(String)
+    decrypt(String)
+    key(String)
+
+    /// Returns the error description carried by any variant.
+    + get message: String {
+        return match this : String {
+            .invalid(msg) => msg
+            .signature(msg) => msg
+            .decrypt(msg) => msg
+            .key(msg) => msg
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
 }
 
 /// A thread-safe HTTP request handler compatible with `valk.http.Server`.
@@ -59,17 +76,17 @@ fn base64url_decode(text: String) String !CookieError {
     let out = ByteBuffer.new(text.bytes + 4)
     let padding: uint = 0
     each text as ch {
-        if padding > 0 && ch != '=' : throw .invalid { message: "Invalid base64url encoding" }
+        if padding > 0 && ch != '=' : throw .invalid("Invalid base64url encoding")
         if ch == '-' : out.write_byte('+')
         else if ch == '_' : out.write_byte('/')
         else if ch == '=' : padding++
         else if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') : out.write_byte(ch)
-        else : throw .invalid { message: "Invalid base64url encoding" }
+        else : throw .invalid("Invalid base64url encoding")
     }
-    if padding > 2 : throw .invalid { message: "Invalid base64url encoding" }
+    if padding > 2 : throw .invalid("Invalid base64url encoding")
     while out.length % 4 != 0 : out.write_byte('=')
     return crypto.base64_decode(out) ! {
-        throw .invalid { message: "Invalid base64url encoding" }
+        throw .invalid("Invalid base64url encoding")
     }
 }
 

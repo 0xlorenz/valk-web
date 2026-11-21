@@ -83,7 +83,7 @@ test "MemorySessionStore: save, load, isolation, delete, and cleanup" {
 test "CookieSessionStore: encode, load, tamper and wrong-key rejection" {
     let empty_err = false
     web.CookieSessionStore.new("") ! {
-        if error_is(E.code, key) : empty_err = true
+        if E is .key : empty_err = true
     }
     assert(empty_err)
 

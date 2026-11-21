@@ -14,22 +14,6 @@ type Handler (atomic fn(Request)(Response))
 type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 ```
 
-## Errors for 'main'
-
-```js
-// Thrown when signing, verifying, encrypting, or decrypting a cookie fails.
-+ error CookieError (invalid, signature, decrypt, key) payload { message: String }
-```
-
-### CookieError
-
-Thrown when signing, verifying, encrypting, or decrypting a cookie fails.
-
-- `invalid`: the cookie text is missing, malformed, or not valid base64url.
-- `signature`: the HMAC signature does not match the payload and secret.
-- `decrypt`: AEAD decryption or authentication tag verification failed.
-- `key`: the signing secret or encryption key is empty.
-
 ## Functions for 'main'
 
 ```js
@@ -207,6 +191,33 @@ Throws `key` when `secret` is empty, `invalid` when the format or encoding is ma
 and `signature` when verification fails.
 
 ## Classes for 'main'
+
+```js
+// Thrown when signing, verifying, encrypting, or decrypting a cookie fails.
++ union CookieError {
+    invalid(String)
+    signature(String)
+    decrypt(String)
+    key(String)
+
+    // Returns the error description carried by any variant.
+    + get message: String
+    + fn to_string() String
+}
+```
+
+### CookieError
+
+Thrown when signing, verifying, encrypting, or decrypting a cookie fails.
+
+- `invalid(message)`: the cookie text is missing, malformed, or not valid base64url.
+- `signature(message)`: the HMAC signature does not match the payload and secret.
+- `decrypt(message)`: AEAD decryption or authentication tag verification failed.
+- `key(message)`: the signing secret or encryption key is empty.
+
+#### message
+
+Returns the error description carried by any variant.
 
 ```js
 // Attributes used when formatting or attaching a `Set-Cookie` header.
