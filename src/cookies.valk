@@ -60,7 +60,7 @@ fn parse_same_site(value: String) http.SameSite {
 
 fn derive_encryption_key(key: String) String !CookieError {
     if key.bytes == 0 : throw .key("Cookie encryption key must not be empty")
-    return crypto.Hmac.sign(crypto.HashAlgorithm.sha256, COOKIE_ENC_DOMAIN, key)
+    return crypto.Hmac.sign(key, crypto.HashAlgorithm.sha256, COOKIE_ENC_DOMAIN)
 }
 
 /// Signs `value` with HMAC-SHA256 using `secret`, returning a cookie-safe base64url token
@@ -70,7 +70,7 @@ fn derive_encryption_key(key: String) String !CookieError {
 + fn sign_cookie(value: String, secret: String) String !CookieError {
     if secret.bytes == 0 : throw .key("Cookie signing secret must not be empty")
     let payload = base64url_encode(value)
-    let mac = crypto.Hmac.sign(crypto.HashAlgorithm.sha256, secret, payload)
+    let mac = crypto.Hmac.sign(payload, crypto.HashAlgorithm.sha256, secret)
     return payload + "." + base64url_encode(mac)
 }
 
@@ -86,7 +86,7 @@ fn derive_encryption_key(key: String) String !CookieError {
     }
     if sig_b64.bytes == 0 : throw .invalid("Malformed signed cookie")
     let sig = base64url_decode(sig_b64) !>
-    if !crypto.Hmac.verify(crypto.HashAlgorithm.sha256, secret, payload_b64, sig) {
+    if !crypto.Hmac.verify(payload_b64, sig, crypto.HashAlgorithm.sha256, secret) {
         throw .signature("Cookie signature verification failed")
     }
     return base64url_decode(payload_b64) !>
@@ -100,7 +100,7 @@ fn derive_encryption_key(key: String) String !CookieError {
 /// Throws `key` when `key` is empty.
 + fn encrypt_cookie(value: String, key: String, aad: String ("")) String !CookieError {
     let enc_key = derive_encryption_key(key) !>
-    let sealed = crypto.seal(enc_key, value, aad) ! {
+    let sealed = crypto.seal(value, enc_key, aad) ! {
         throw .decrypt("Failed to encrypt cookie value")
     }
     return base64url_encode(sealed)
@@ -113,7 +113,7 @@ fn derive_encryption_key(key: String) String !CookieError {
 + fn decrypt_cookie(token: String, key: String, aad: String ("")) String !CookieError {
     let enc_key = derive_encryption_key(key) !>
     let sealed = base64url_decode(token) !>
-    return crypto.unseal(enc_key, sealed, aad) ! {
+    return crypto.unseal(sealed, enc_key, aad) ! {
         throw .decrypt("Failed to decrypt or authenticate cookie")
     }
 }
