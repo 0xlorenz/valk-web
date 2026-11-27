@@ -7,7 +7,7 @@ Requires Valk 0.9.1 or newer.
 ## Install
 
 ```
-vman install github.com/ctxcode/valk-web
+vman install github.com/zikue/valk-web
 ```
 
 ## Quick Start
