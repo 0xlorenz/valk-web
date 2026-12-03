@@ -205,3 +205,85 @@ test "CORS & SecurityHeaders HTTP: wildcard with credentials echoes origin, empt
     server.shutdown()
     await running !!
 }
+
+
+test "CORS HTTP: Vary: Origin on missing Origin for dynamic policy & preserves multiple Vary headers" {
+    let port: u16 = 19834
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let _ = req
+        let res = http.Response.text("ok")
+        res.add_header("Vary", "Accept-Encoding")
+        res.add_header("Vary", "Accept-Language")
+        return res
+    })
+    server.add_middleware(web.cors_middleware(web.CorsOptions {
+        allowed_origins: .{ "https://app.example.com" }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+
+    // Request WITHOUT Origin still gets Vary: Origin AND preserves both existing Vary headers!
+    let r_no_origin = http.get(base + "/") !!
+    assert(r_no_origin.status == 200)
+    assert(!r_no_origin.headers.has("access-control-allow-origin"))
+    let vary_all = r_no_origin.headers.get_all("vary").join(", ")
+    assert(vary_all.contains("Accept-Encoding"))
+    assert(vary_all.contains("Accept-Language"))
+    assert(vary_all.contains("Origin"))
+
+    // Request WITH allowed Origin preserves all Vary headers without clobbering
+    let r_with_origin = http.get(base + "/", http.Options {
+        headers: http.Headers { "Origin" => "https://app.example.com" }
+    }) !!
+    assert((r_with_origin.headers.get("access-control-allow-origin") !? "") == "https://app.example.com")
+    let vary2 = r_with_origin.headers.get_all("vary").join(", ")
+    assert(vary2.contains("Accept-Encoding") && vary2.contains("Accept-Language") && vary2.contains("Origin"))
+
+    server.shutdown()
+    await running !!
+}
+
+test "SecurityHeaders HTTP: CORP, COEP, CSP-Report-Only + html_escape and is_safe_redirect" {
+    let port: u16 = 19835
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let _ = req
+        return http.Response.text("ok")
+    })
+    server.add_middleware(web.security_headers_middleware(web.SecurityHeaders {
+        content_security_policy_report_only: "default-src 'self'; report-uri /csp"
+        cross_origin_resource_policy: "same-origin"
+        cross_origin_embedder_policy: "require-corp"
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let r = http.get("http://127.0.0.1:" + port + "/") !!
+    assert((r.headers.get("content-security-policy-report-only") !? "") == "default-src 'self'; report-uri /csp")
+    assert((r.headers.get("cross-origin-resource-policy") !? "") == "same-origin")
+    assert((r.headers.get("cross-origin-embedder-policy") !? "") == "require-corp")
+
+    server.shutdown()
+    await running !!
+
+    // html_escape & html_escape_into
+    assert(web.html_escape("<a href=\"x\" title='y'>&</a>") == "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;")
+    let buf = ByteBuffer.new()
+    let written = web.html_escape_into("<b>a & 'b'</b>", buf) !!
+    let escaped = buf.into_string()
+    assert(written == escaped.bytes && escaped == "&lt;b&gt;a &amp; &#39;b&#39;&lt;/b&gt;")
+
+    // is_safe_redirect
+    assert(web.is_safe_redirect("/"))
+    assert(web.is_safe_redirect("/dashboard?tab=1#top"))
+    assert(!web.is_safe_redirect(""))
+    assert(!web.is_safe_redirect("//evil.com"))
+    assert(!web.is_safe_redirect("/\\evil.com"))
+    assert(!web.is_safe_redirect("/path\\evil"))
+    assert(!web.is_safe_redirect("https://evil.com"))
+    assert(!web.is_safe_redirect("javascript:alert(1)"))
+    assert(!web.is_safe_redirect("/ok\r\nSet-Cookie: x=1"))
+    assert(!web.is_safe_redirect("/\t/evil.com"))
+    assert(!web.is_safe_redirect(" /leading-space"))
+}

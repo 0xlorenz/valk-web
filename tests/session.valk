@@ -383,3 +383,271 @@ test "Session HTTP: untouched new sessions are not saved, unknown IDs are not ad
     server.shutdown()
     await running !!
 }
+
+
+class SessionUserPayload {
+    name: String
+    level: int
+}
+
+test "Session: typed helpers, peek_flash, bounded MemorySessionStore, overflow safety, and CookieSessionStore limits/rotation" {
+    let sess = web.Session.new()
+    sess.set_int("age", 42)
+    sess.set_bool("admin", true)
+    sess.set_bool("muted", false)
+    sess.set_json("profile", SessionUserPayload { name: "alice", level: 7 })
+    assert((sess.get_int("age") ?? 0) == 42)
+    assert((sess.get_bool("admin") ?? false) == true)
+    assert((sess.get_bool("muted") ?? true) == false)
+    let profile = sess.get_json[SessionUserPayload]("profile") ?! panic("expected profile")
+    assert(profile.name == "alice" && profile.level == 7)
+    assert(!isset(sess.get_int("missing")))
+
+    // peek_flash reads without consuming or dirtying
+    sess.flash("info", "hello")
+    sess.dirty = false
+    assert((sess.peek_flash("info") ?? "") == "hello")
+    assert(!sess.dirty)
+    assert((sess.get_flash("info") ?? "") == "hello")
+    assert(sess.dirty && !isset(sess.peek_flash("info")))
+
+    // Bounded MemorySessionStore evicts expired first, then oldest
+    let store = web.MemorySessionStore.new(2)
+    store.save("s1", Map[String]{ "v" => "1" }, 60)
+    store.save("s2", Map[String]{ "v" => "2" }, 60)
+    assert(store.count() == 2)
+    store.save("s3", Map[String]{ "v" => "3" }, 60)
+    assert(store.count() == 2)
+    assert(!isset(store.load("s1")))
+    assert(isset(store.load("s2")) && isset(store.load("s3")))
+
+    // Saturating TTL arithmetic: uint.$max does not wrap to 0 or expire immediately
+    store.save("huge", Map[String]{ "k" => "v" }, uint.$max)
+    assert(isset(store.load("huge")))
+
+    // CookieSessionStore rotation, custom AAD, 4KB size limit, and overflow safety
+    let cs_old = web.CookieSessionStore.new("cookie-key-v1", null, "custom-aad") !!
+    let cs_new = web.CookieSessionStore.new("cookie-key-v2", .{ "cookie-key-v1" }, "custom-aad") !!
+    let tok_old = cs_old.encode("sid-rot", Map[String]{ "u" => "alice" }, 300) !!
+    let dec_rot = cs_new.load(tok_old) ?! panic("expected rotation decode")
+    assert(dec_rot.get("u") !! == "alice")
+
+    // Wrong AAD cannot decode
+    let cs_other_aad = web.CookieSessionStore.new("cookie-key-v1", null, "other-aad") !!
+    assert(!isset(cs_other_aad.load(tok_old)))
+
+    // Huge TTL does not overflow exp into negative value
+    let tok_huge = cs_new.encode("sid-huge", Map[String]{ "k" => "v" }, uint.$max) !!
+    assert(isset(cs_new.load(tok_huge)))
+
+    // Exceeding 4KB cookie limit throws CookieError.invalid
+    let big_val = ByteBuffer.new(5000)
+    let i: uint = 0
+    while i < 4000 {
+        big_val.write_byte('A')
+        i++
+    }
+    let too_big = false
+    cs_new.encode("sid-big", Map[String]{ "blob" => big_val.into_string() }, 60) ! {
+        if E is .invalid : too_big = true
+    }
+    assert(too_big)
+}
+
+test "Session HTTP: save_uninitialized, secret rotation, max_lifetime_seconds, nested middleware, and on_error" {
+    let port: u16 = 19830
+    let store = web.MemorySessionStore.new()
+
+    // Seed a signed cookie using the old secret
+    let old_sid = "rotated-sid-123456"
+    store.save(old_sid, Map[String]{ "user" => "bob" }, 300)
+    let old_cookie = web.sign_cookie(old_sid, "old-sess-secret") !!
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let sess = web.session(req) ?! return http.Response.empty(500)
+        if req.path == "/init" {
+            return http.Response.text("id=" + sess.id)
+        }
+        return http.Response.text("user=" + (sess.get("user") ?? "anon"))
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        cookie_name: "rot_sid"
+        secret: "new-sess-secret"
+        fallback_secrets: .{ "old-sess-secret" }
+        save_uninitialized: true
+        ttl_seconds: 0
+        cookie: web.CookieOptions { secure: false }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+
+    // 1. save_uninitialized saves untouched session and sets browser-session cookie (ttl_seconds: 0 -> no Max-Age)
+    let r1 = http.get(base + "/init") !!
+    assert(r1.status == 200)
+    let c1 = find_cookie(r1, "rot_sid") ?! panic("expected uninitialized cookie")
+    assert(!isset(c1.max_age))
+
+    // 2. Old-secret cookie is accepted and automatically re-signed with new secret!
+    let r2 = http.get(base + "/me", http.Options {
+        headers: http.Headers { "Cookie" => "rot_sid=" + old_cookie }
+    }) !!
+    assert(r2.body == "user=bob")
+    let rekeyed = find_cookie(r2, "rot_sid") ?! panic("expected re-signed cookie")
+    assert(rekeyed.value != old_cookie)
+    assert(web.verify_cookie(rekeyed.value, "new-sess-secret") !! == old_sid)
+
+    server.shutdown()
+    await running !!
+
+    // 3. max_lifetime_seconds expires rolling session after absolute lifetime + nested session_middleware preserves outer
+    let port2: u16 = 19831
+    let outer_store = web.MemorySessionStore.new()
+    let inner_store = web.MemorySessionStore.new()
+
+    let inner_handler = web.apply(web.session_middleware(inner_store, web.SessionOptions {
+        cookie_name: "inner_sid"
+        cookie: web.CookieOptions { secure: false }
+    }), fn(req: http.Request) http.Response {
+        let s = web.session(req) ?! return http.Response.empty(500)
+        s.set("scope", "inner")
+        return http.Response.text("inner-ok")
+    })
+
+    let outer_handler: web.Handler = fn(req: http.Request) http.Response {
+        let outer = web.session(req) ?! return http.Response.empty(500)
+        if req.path == "/nested" {
+            outer.set("scope", "outer")
+            let _ = inner_handler(req)
+            // Outer session must STILL be active on req after inner_handler returns!
+            let still_outer = web.session(req) ?! return http.Response.text("clobbered", 500)
+            return http.Response.text(still_outer.get("scope") ?? "missing")
+        }
+        if req.path == "/start" {
+            outer.set("who", "carol")
+            return http.Response.text("started")
+        }
+        return http.Response.text(outer.get("who") ?? "expired")
+    }
+
+    let s2 = http.Server.new("127.0.0.1", port2, outer_handler)
+    s2.add_middleware(web.session_middleware(outer_store, web.SessionOptions {
+        cookie_name: "outer_sid"
+        ttl_seconds: 60
+        max_lifetime_seconds: 1
+        rolling: true
+        cookie: web.CookieOptions { secure: false }
+    }))
+    let run2 = co s2.start(1)
+    wait_for_port(port2)
+
+    let base2 = "http://127.0.0.1:" + port2
+    let client = http.Client.new()
+
+    // Nested middleware preserved outer context
+    let rn = client.get(base2 + "/nested") !!
+    assert(rn.status == 200 && rn.body == "outer")
+
+    // Rolling session expires after max_lifetime_seconds (1s)
+    assert((client.get(base2 + "/start") !!).body == "started")
+    assert((client.get(base2 + "/check") !!).body == "carol")
+    time.sleep_ms(1100)
+    assert((client.get(base2 + "/check") !!).body == "expired")
+
+    client.close()
+    s2.shutdown()
+    await run2 !!
+}
+
+
+class SessionErrorBox $atomic {
+    - state: core.Lock[Array[String]]
+
+    static fn new() SELF {
+        return SELF {
+            state: core.Lock[Array[String]].new(Array[String].new()) !!
+        }
+    }
+
+    fn push(msg: String) @threadsafe {
+        lock this.state as a : a.append(msg)
+    }
+
+    fn count() uint @threadsafe {
+        lock this.state as a : return a.length
+    }
+}
+
+test "Session HTTP: CookieSessionStore rolling, regenerate_id, and on_error on oversized cookie" {
+    let port: u16 = 19842
+    let store = web.CookieSessionStore.new("cookie-rolling-key", null, "valk-web-session-v1", 512) !!
+    let errs = SessionErrorBox.new()
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let sess = web.session(req) ?! return http.Response.empty(500)
+        if req.path == "/init" {
+            sess.set("user", "dana")
+            return http.Response.text(sess.id)
+        }
+        if req.path == "/regen" {
+            let old_id = sess.id
+            let new_id = sess.regenerate_id()
+            return http.Response.text(old_id + "->" + new_id)
+        }
+        if req.path == "/oversize" {
+            let buf = ByteBuffer.new(700)
+            let i: uint = 0
+            while i < 650 {
+                buf.write_byte('z')
+                i++
+            }
+            sess.set("huge", buf.into_string())
+            return http.Response.text("attempted")
+        }
+        return http.Response.text((sess.get("user") ?? "anon") + ":" + sess.id)
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        cookie_name: "c_roll"
+        rolling: true
+        cookie: web.CookieOptions { secure: false }
+        on_error: fn(msg: String) {
+            errs.push(msg)
+        }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    let r1 = client.get(base + "/init") !!
+    let id1 = r1.body
+    assert(isset(find_cookie(r1, "c_roll")))
+
+    // Rolling re-issues cookie even on read-only request
+    let r2 = client.get(base + "/read") !!
+    assert(r2.body == "dana:" + id1)
+    assert(isset(find_cookie(r2, "c_roll")))
+
+    // regenerate_id changes session ID while preserving data
+    let r3 = client.get(base + "/regen") !!
+    let parts = r3.body.split("->")
+    let id2 = parts.get(1) !!
+    assert(id2 != id1)
+    let r4 = client.get(base + "/read") !!
+    assert(r4.body == "dana:" + id2)
+
+    // Oversized cookie triggers on_error instead of silently dropping
+    let r5 = client.get(base + "/oversize") !!
+    assert(r5.status == 200)
+    assert(errs.count() == 1)
+
+    client.close()
+    server.shutdown()
+    await running !!
+}

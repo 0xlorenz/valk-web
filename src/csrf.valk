@@ -1,12 +1,16 @@
 use valk.crypto
 use valk.http
+use valk.io
+use valk.time
 
 class CsrfContext {
     token: String
     field_name: String
+    token_bytes: uint
+    rotated: bool (false)
 }
 
-// Thread-local map of in-flight request pointer -> active CSRF token & field name
+// Thread-local map of in-flight request pointer -> active CSRF context
 global active_csrf: HashMap[uint, CsrfContext] (.new())
 
 /// Configuration for `csrf_middleware`.
@@ -16,6 +20,10 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
     /// Leave empty to generate a random per-process secret; set an explicit secret when
     /// running multiple server instances behind a load balancer.
     + secret: String ("")
+    /// Optional previous HMAC secrets accepted when verifying existing CSRF cookies during
+    /// zero-downtime secret rotation. Cookies verified with a fallback secret are automatically
+    /// re-signed with the primary `secret`.
+    + fallback_secrets: Array[String] (.{})
     /// Name of the cookie holding the signed CSRF token; defaults to `"_csrf"`.
     + cookie_name: String ("_csrf")
     /// Form field name inspected on unsafe requests; defaults to `"_csrf"`.
@@ -26,14 +34,40 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
     + cookie: CookieOptions (.{})
     /// Number of random bytes used to generate each token; defaults to 32.
     + token_bytes: uint (32)
-    /// Exact request paths exempt from CSRF verification.
+    /// Exact request paths exempt from CSRF verification (and cookie generation).
     + exempt_paths: Array[String] (.{})
+    /// Path prefixes exempt from CSRF verification (e.g. `"/webhooks"` matches `"/webhooks"`
+    /// and `"/webhooks/stripe"`).
+    + exempt_prefixes: Array[String] (.{})
+    /// Optional predicate returning `true` to exempt a request from CSRF verification
+    /// (for example Bearer-authenticated API requests).
+    + exempt_fn: ?atomic fn(http.Request)(bool) (null)
+    /// When true, also validates `Sec-Fetch-Site` / `Origin` headers on unsafe requests to
+    /// defend against subdomain cookie-tossing in addition to double-submit token checks.
+    + check_fetch_metadata: bool (false)
+    /// Additional trusted cross-origin `Origin` values allowed when `check_fetch_metadata` is true.
+    + allowed_origins: Array[String] (.{})
+    /// Optional custom error handler invoked on CSRF failure; receives `(req, reason)` and
+    /// returns the response (defaults to `403 Forbidden` plain text).
+    + on_error: ?atomic fn(http.Request, String)(http.Response) (null)
 }
 
 /// Returns the CSRF token associated with `req` by `csrf_middleware`, or `null` if
-/// `csrf_middleware` is not active for this request.
+/// `csrf_middleware` is not active for this request (or the request was exempt).
 + fn csrf_token(req: http.Request) ?String {
     let ctx = active_csrf.get(request_key(req)) ! return null
+    return ctx.token
+}
+
+/// Generates a fresh CSRF token for `req` and schedules `csrf_middleware` to set the
+/// updated signed CSRF cookie on the response.
+///
+/// Call after login or privilege changes alongside `session.regenerate_id()`.
+/// Returns `null` when `csrf_middleware` is not active for `req`.
++ fn rotate_csrf_token(req: http.Request) ?String {
+    let ctx = active_csrf.get(request_key(req)) ! return null
+    ctx.token = random_token(ctx.token_bytes)
+    ctx.rotated = true
     return ctx.token
 }
 
@@ -43,7 +77,25 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
 /// Returns an empty string when `csrf_middleware` is not active for `req`.
 + fn csrf_hidden_input(req: http.Request) String {
     let ctx = active_csrf.get(request_key(req)) ! return ""
-    return "<input type=\"hidden\" name=\"" + html_escape_attr(ctx.field_name) + "\" value=\"" + html_escape_attr(ctx.token) + "\">"
+    let buf = ByteBuffer.new(48 + ctx.field_name.bytes + ctx.token.bytes)
+    csrf_hidden_input_into(req, buf) ! return ""
+    return buf.into_string()
+}
+
+/// Writes the HTML hidden input element carrying the request's CSRF token directly to `out`,
+/// returning the number of bytes written (0 when `csrf_middleware` is not active for `req`).
++ fn csrf_hidden_input_into(req: http.Request, out: io.Writer) uint !io.IoError {
+    let ctx = active_csrf.get(request_key(req)) ! return 0
+    let written: uint = 0
+    io.write_all(out, "<input type=\"hidden\" name=\"") !>
+    written += 27
+    written += html_escape_into(ctx.field_name, out) !>
+    io.write_all(out, "\" value=\"") !>
+    written += 9
+    written += html_escape_into(ctx.token, out) !>
+    io.write_all(out, "\">") !>
+    written += 2
+    return written
 }
 
 /// Creates a signed double-submit cookie CSRF protection middleware.
@@ -56,87 +108,283 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
 + fn csrf_middleware(options: ?CsrfOptions (null)) Middleware {
     let opts = options ?? CsrfOptions {}
     let secret = opts.secret.bytes > 0 ? opts.secret : crypto.random_bytes(32)
+    let signer = CookieSigner.new(secret, opts.fallback_secrets) ! panic("Failed to initialize CSRF signer")
     let cookie_name = opts.cookie_name
     let field_name = opts.field_name
     let token_bytes = opts.token_bytes > 0 ? opts.token_bytes : 32
     let headers_joined = opts.header_names.join("\n")
     let exempt_joined = opts.exempt_paths.join("\n")
-    let has_exempt = opts.exempt_paths.length > 0
+    let exempt_prefixes_joined = opts.exempt_prefixes.join("\n")
+    let exempt_fn = opts.exempt_fn
+    let check_fetch_meta = opts.check_fetch_metadata
+    let allowed_origins_joined = opts.allowed_origins.join("\n")
+    let on_error = opts.on_error
     let c_path = opts.cookie.path
     let c_domain = opts.cookie.domain
     let has_c_max_age = isset(opts.cookie.max_age)
     let c_max_age_val: int = opts.cookie.max_age ?? 0
+    let c_exp_dt = opts.cookie.expires
+    let has_c_expires = isset(c_exp_dt)
+    let c_expires_sec: int = isset(c_exp_dt) ? c_exp_dt.unix_seconds() : 0
     let c_http_only = opts.cookie.http_only
     let c_secure = opts.cookie.secure
     let c_same_site = opts.cookie.same_site
+    let c_partitioned = opts.cookie.partitioned
 
     return fn(req: http.Request, next: Handler) http.Response {
-        let resolved_max_age: ?int = has_c_max_age ? c_max_age_val : null
-        let cookie_opts = CookieOptions {
-            path: c_path
-            domain: c_domain
-            max_age: resolved_max_age
-            http_only: c_http_only
-            secure: c_secure
-            same_site: c_same_site
+        let is_exempt = (exempt_joined.bytes > 0 && joined_contains_exact(exempt_joined, req.path))
+            || (exempt_prefixes_joined.bytes > 0 && joined_has_prefix_match(exempt_prefixes_joined, req.path))
+            || (isset(exempt_fn) && exempt_fn(req))
+
+        if is_exempt {
+            return next(req)
+        }
+
+        let safe = is_safe_method_view(req.method)
+
+        if !safe && check_fetch_meta {
+            let reason = check_cross_origin_headers(
+                req.header("sec-fetch-site") !? "",
+                req.header("origin") !? "",
+                req.header("host") !? "",
+                allowed_origins_joined,
+                false
+            )
+            if reason.bytes > 0 {
+                return csrf_error_response(req, on_error, reason)
+            }
         }
 
         let token = ""
         let has_valid_cookie = false
+        let used_fallback = false
         let raw_cookie = req.cookie(cookie_name) !? ""
         if raw_cookie.bytes > 0 {
-            let verified = verify_cookie(raw_cookie, secret) !? null
-            if isset(verified) && verified.bytes > 0 {
-                token = verified
-                has_valid_cookie = true
+            let payload_b64, fb = signer.verify_split(raw_cookie, "") !? ("", false)
+            if payload_b64.length > 0 {
+                let decoded = base64url_decode(payload_b64) !? ""
+                if decoded.bytes > 0 {
+                    token = decoded
+                    has_valid_cookie = true
+                    used_fallback = fb
+                }
             }
         }
-        if !has_valid_cookie {
-            token = random_token(token_bytes)
-        }
 
-        let is_exempt = has_exempt && path_in_list(req.path, exempt_joined)
-        if !is_exempt && !is_safe_method(req.method) {
+        if !safe {
             if !has_valid_cookie {
-                return http.Response.text("Forbidden: missing or invalid CSRF cookie", 403)
+                return csrf_error_response(req, on_error, "Forbidden: missing or invalid CSRF cookie")
             }
             let submitted = extract_csrf_token(req, headers_joined, field_name)
             if submitted.bytes == 0 || !crypto.constant_time_equals(submitted, token) {
-                return http.Response.text("Forbidden: invalid CSRF token", 403)
+                return csrf_error_response(req, on_error, "Forbidden: invalid CSRF token")
             }
+        } else if !has_valid_cookie {
+            token = random_token(token_bytes)
         }
 
+        let ctx = CsrfContext { token: token, field_name: field_name, token_bytes: token_bytes }
         let rkey = request_key(req)
-        active_csrf.set(rkey, CsrfContext { token: token, field_name: field_name })
-        defer active_csrf.remove(rkey)
+        let prev_ctx = active_csrf.get(rkey) !? null
+        active_csrf.set(rkey, ctx)
+        defer {
+            if isset(prev_ctx) : active_csrf.set(rkey, prev_ctx)
+            else : active_csrf.remove(rkey)
+        }
 
         let res = next(req)
-        if !has_valid_cookie {
-            let signed = sign_cookie(token, secret) ! return res
+        if !has_valid_cookie || used_fallback || ctx.rotated {
+            let resolved_max_age: ?int = has_c_max_age ? c_max_age_val : null
+            let resolved_expires: ?time.DateTime = has_c_expires ? (time.DateTime.from_unix_seconds(c_expires_sec) !? null) : null
+            let cookie_opts = CookieOptions {
+                path: c_path
+                domain: c_domain
+                max_age: resolved_max_age
+                expires: resolved_expires
+                http_only: c_http_only
+                secure: c_secure
+                same_site: c_same_site
+                partitioned: c_partitioned
+            }
+            let signed = signer.sign(ctx.token)
             set_cookie(res, cookie_name, signed, cookie_opts)
         }
         return res
     }
 }
 
-fn is_safe_method(method: String) bool {
-    let m = method.upper()
-    return m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "TRACE"
+/// Configuration for `cross_origin_protection_middleware` and `cross_origin_direct_middleware`.
+///
+/// Implements cookie-less Fetch Metadata (`Sec-Fetch-Site`) and `Origin`-vs-`Host` CSRF
+/// protection for modern browsers, mitigating subdomain cookie-tossing without requiring tokens.
++ class CrossOriginOptions {
+    /// Trusted cross-origin `Origin` values explicitly permitted on unsafe requests
+    /// (for example `"https://partner.example.com"`).
+    + allowed_origins: Array[String] (.{})
+    /// When true, allows `Sec-Fetch-Site: same-site` requests (different subdomains of the
+    /// same registrable domain); defaults to `false` for strict same-origin protection.
+    + allow_same_site: bool (false)
+    /// Exact request paths exempt from cross-origin checks.
+    + exempt_paths: Array[String] (.{})
+    /// Path prefixes exempt from cross-origin checks.
+    + exempt_prefixes: Array[String] (.{})
+    /// Optional predicate returning `true` to exempt a request (`Middleware` only).
+    + exempt_fn: ?atomic fn(http.Request)(bool) (null)
+    /// Optional custom error handler returning the rejection response (`Middleware` only).
+    + on_error: ?atomic fn(http.Request, String)(http.Response) (null)
 }
 
-fn path_in_list(path: String, joined: String) bool {
-    each joined.split("\n") as p {
-        if p.bytes > 0 && p == path : return true
+/// Creates a cookie-less Fetch Metadata (`Sec-Fetch-Site` / `Origin`) CSRF protection middleware.
+///
+/// Safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`) are always allowed. Unsafe methods are
+/// checked via `Sec-Fetch-Site` (`same-origin` or `none` allowed; `cross-site` and optionally
+/// `same-site` blocked unless `Origin` is in `allowed_origins`), falling back to `Origin` vs
+/// `Host` comparison when `Sec-Fetch-Site` is absent.
++ fn cross_origin_protection_middleware(options: ?CrossOriginOptions (null)) Middleware {
+    let opts = options ?? CrossOriginOptions {}
+    let allowed_origins_joined = opts.allowed_origins.join("\n")
+    let allow_same_site = opts.allow_same_site
+    let exempt_joined = opts.exempt_paths.join("\n")
+    let exempt_prefixes_joined = opts.exempt_prefixes.join("\n")
+    let exempt_fn = opts.exempt_fn
+    let on_error = opts.on_error
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        if is_safe_method_view(req.method) : return next(req)
+        if exempt_joined.bytes > 0 && joined_contains_exact(exempt_joined, req.path) : return next(req)
+        if exempt_prefixes_joined.bytes > 0 && joined_has_prefix_match(exempt_prefixes_joined, req.path) : return next(req)
+        if isset(exempt_fn) && exempt_fn(req) : return next(req)
+
+        let reason = check_cross_origin_headers(
+            req.header("sec-fetch-site") !? "",
+            req.header("origin") !? "",
+            req.header("host") !? "",
+            allowed_origins_joined,
+            allow_same_site
+        )
+        if reason.bytes > 0 {
+            return csrf_error_response(req, on_error, reason)
+        }
+        return next(req)
     }
-    return false
+}
+
+/// Zero-copy `DirectMiddleware` version of `cross_origin_protection_middleware` for `http.DirectHandler`.
++ fn cross_origin_direct_middleware(options: ?CrossOriginOptions (null)) DirectMiddleware {
+    let opts = options ?? CrossOriginOptions {}
+    let allowed_origins_joined = opts.allowed_origins.join("\n")
+    let allow_same_site = opts.allow_same_site
+    let exempt_joined = opts.exempt_paths.join("\n")
+    let exempt_prefixes_joined = opts.exempt_prefixes.join("\n")
+
+    return fn(req: &http.RequestView, res: http.ResponseWriter, next: http.DirectHandler) {
+        if is_safe_method_view(req.method) {
+            next(req, res)
+            return
+        }
+        if exempt_joined.bytes > 0 && joined_contains_exact(exempt_joined, req.path) {
+            next(req, res)
+            return
+        }
+        if exempt_prefixes_joined.bytes > 0 && joined_has_prefix_match(exempt_prefixes_joined, req.path) {
+            next(req, res)
+            return
+        }
+        let reason = check_cross_origin_headers(
+            req.header_view("sec-fetch-site") !? "",
+            req.header_view("origin") !? "",
+            req.header_view("host") !? "",
+            allowed_origins_joined,
+            allow_same_site
+        )
+        if reason.bytes > 0 {
+            res.send(reason, 403)
+            return
+        }
+        next(req, res)
+    }
+}
+
+// Returns "" when allowed, or an error message when blocked.
+fn check_cross_origin_headers(
+    sec_fetch_site: local &[u8],
+    origin: local &[u8],
+    host: local &[u8],
+    allowed_origins_joined: local &[u8],
+    allow_same_site: bool
+) String {
+    let sfs = trim_ascii_ws(sec_fetch_site)
+    let orig = trim_ascii_ws(origin)
+
+    if sfs.length > 0 {
+        if sfs.equals_ignore_ascii_case("same-origin") || sfs.equals_ignore_ascii_case("none") : return ""
+        if allow_same_site && sfs.equals_ignore_ascii_case("same-site") : return ""
+        if orig.length > 0 && allowed_origins_joined.length > 0 && joined_contains_exact(allowed_origins_joined, orig) {
+            return ""
+        }
+        return "Forbidden: cross-origin request blocked by Fetch Metadata"
+    }
+
+    // No Sec-Fetch-Site header: fall back to Origin vs Host when Origin is present
+    if orig.length == 0 : return ""
+    if orig.equals_ignore_ascii_case("null") {
+        return "Forbidden: cross-origin request from null Origin"
+    }
+    if allowed_origins_joined.length > 0 && joined_contains_exact(allowed_origins_joined, orig) {
+        return ""
+    }
+    let h = trim_ascii_ws(host)
+    if h.length > 0 && origin_matches_host(orig, h) {
+        return ""
+    }
+    return "Forbidden: cross-origin request Origin does not match Host"
+}
+
+// Extracts the host[:port] authority from `origin` (e.g. "https://example.com:8443") and
+// compares it case-insensitively with `host`.
+fn origin_matches_host(origin: local &[u8], host: local &[u8]) bool {
+    let i: uint = 0
+    let len = origin.length
+    // Find "://"
+    let scheme_end: uint = len
+    while i + 2 < len {
+        if origin[i] == ':' && origin[i + 1] == '/' && origin[i + 2] == '/' {
+            scheme_end = i + 3
+            break
+        }
+        i++
+    }
+    if scheme_end >= len : return false
+    let rest = origin.view(scheme_end, len - scheme_end)
+    let slash = rest.index_of_byte('/') !? rest.length
+    let authority = rest.view(0, slash)
+    return authority.length == host.length && authority.equals_ignore_ascii_case(host)
+}
+
+fn csrf_error_response(req: http.Request, on_error: ?atomic fn(http.Request, String)(http.Response), reason: String) http.Response {
+    if isset(on_error) : return on_error(req, reason)
+    return http.Response.text(reason, 403)
+}
+
+fn is_safe_method_view(method: local &[u8]) bool {
+    return method.equals_ignore_ascii_case("GET")
+        || method.equals_ignore_ascii_case("HEAD")
+        || method.equals_ignore_ascii_case("OPTIONS")
+        || method.equals_ignore_ascii_case("TRACE")
 }
 
 fn extract_csrf_token(req: http.Request, headers_joined: String, field_name: String) String {
     if headers_joined.bytes > 0 {
-        each headers_joined.split("\n") as hname {
-            if hname.bytes == 0 : continue
-            let val = req.header(hname) !? ""
-            if val.bytes > 0 : return val
+        let pos: uint = 0
+        let total = headers_joined.bytes
+        while pos < total {
+            let end = headers_joined.index_of_byte('\n', pos) !? total
+            if end > pos {
+                let hname = headers_joined.range(pos, end - pos)
+                let val = req.header(hname) !? ""
+                if val.bytes > 0 : return val
+            }
+            pos = end + 1
         }
     }
     if field_name.bytes > 0 {
@@ -145,17 +393,4 @@ fn extract_csrf_token(req: http.Request, headers_joined: String, field_name: Str
         if val.bytes > 0 : return val
     }
     return ""
-}
-
-fn html_escape_attr(text: String) String {
-    let out = ByteBuffer.new(text.bytes)
-    each text as ch {
-        if ch == '&' : out.write("&amp;")
-        else if ch == '"' : out.write("&quot;")
-        else if ch == '\'' : out.write("&#39;")
-        else if ch == '<' : out.write("&lt;")
-        else if ch == '>' : out.write("&gt;")
-        else : out.write_byte(ch)
-    }
-    return out.into_string()
 }

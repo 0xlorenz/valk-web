@@ -1,0 +1,336 @@
+use web
+use valk.core
+use valk.crypto
+use valk.http
+use valk.sync
+
+class LogCaptureState {
+    entries: Array[String] (.{})
+}
+
+class LogCapture $atomic {
+    - state: core.Lock[LogCaptureState]
+
+    static fn new() SELF {
+        return SELF {
+            state: core.Lock[LogCaptureState].new(LogCaptureState {}) !!
+        }
+    }
+
+    fn record(entry: web.AccessLogEntry) @threadsafe {
+        let line = entry.method + " " + entry.path + " " + entry.status + " rid=" + entry.request_id + " bytes=" + entry.response_bytes
+        lock this.state as s {
+            s.entries.append(line)
+        }
+    }
+
+    fn snapshot() Array[String] @threadsafe {
+        lock this.state as s {
+            return s.entries.clone()
+        }
+    }
+}
+
+test "Middleware HTTP: request_id_middleware, logger_middleware, cache_control, and no_store" {
+    let port: u16 = 19838
+    let logs = LogCapture.new()
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let rid = web.request_id(req) ?? "missing"
+        if req.path == "/custom-cache" {
+            let res = http.Response.text("cached:" + rid)
+            res.set_header("Cache-Control", "public, max-age=300")
+            return res
+        }
+        return http.Response.text("rid=" + rid)
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.request_id_middleware())
+    server.add_middleware(web.logger_middleware(web.LoggerOptions {
+        sink: fn(entry: web.AccessLogEntry) {
+            logs.record(entry)
+        }
+        skip_fn: fn(req: http.Request) bool {
+            return req.path == "/health"
+        }
+    }))
+    server.add_middleware(web.no_store_middleware())
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+
+    // 1. Auto-generated request ID echoed on response & no-store set
+    let r1 = http.get(base + "/hello") !!
+    let rid1 = r1.headers.get("x-request-id") !? ""
+    assert(rid1.bytes >= 20)
+    assert(r1.body == "rid=" + rid1)
+    assert((r1.headers.get("cache-control") !? "") == "no-store")
+
+    // 2. Valid incoming X-Request-Id is propagated
+    let r2 = http.get(base + "/hello", http.Options {
+        headers: http.Headers { "X-Request-Id" => "trace-abc-123" }
+    }) !!
+    assert((r2.headers.get("x-request-id") !? "") == "trace-abc-123")
+    assert(r2.body == "rid=trace-abc-123")
+
+    // 3. Unsafe incoming X-Request-Id (with spaces / quotes) is rejected and replaced
+    let r3 = http.get(base + "/hello", http.Options {
+        headers: http.Headers { "X-Request-Id" => "bad id \"injected\"" }
+    }) !!
+    let rid3 = r3.headers.get("x-request-id") !? ""
+    assert(rid3.bytes >= 20 && rid3 != "bad id \"injected\"")
+
+    // 4. Route-level Cache-Control override is preserved
+    let r4 = http.get(base + "/custom-cache") !!
+    assert((r4.headers.get("cache-control") !? "") == "public, max-age=300")
+
+    // 5. Skipped path is not logged
+    let _ = http.get(base + "/health") !!
+
+    let recorded = logs.snapshot()
+    assert(recorded.length == 4)
+    assert((recorded.get(1) !!).contains("GET /hello 200 rid=trace-abc-123"))
+
+    server.shutdown()
+    await running !!
+}
+
+test "Middleware HTTP: basic_auth_middleware and bearer_auth_middleware" {
+    let port: u16 = 19839
+
+    // Unit check for parse_basic_auth
+    let b64_ok = crypto.base64_encode("alice:s3cr:et")
+    let creds = web.parse_basic_auth("Basic " + b64_ok) ?! panic("expected basic creds")
+    assert(creds.username == "alice" && creds.password == "s3cr:et")
+    assert(!isset(web.parse_basic_auth("Bearer token")))
+    assert(!isset(web.parse_basic_auth("Basic not-valid-base64!!!")))
+
+    let basic_handler = web.apply(web.basic_auth_middleware(web.BasicAuthOptions {
+        realm: "Admin \"Panel\""
+        users: Map[String]{ "admin" => "hunter2" }
+    }), fn(req: http.Request) http.Response {
+        return http.Response.text("user=" + (web.basic_auth_user(req) ?? "none"))
+    })
+
+    let bearer_handler = web.apply(web.bearer_auth_middleware(web.BearerAuthOptions {
+        realm: "API"
+        verify_fn: fn(tok: String) bool {
+            return crypto.constant_time_equals(tok, "secret-api-token")
+        }
+    }), fn(req: http.Request) http.Response {
+        return http.Response.text("tok=" + (web.bearer_token(req) ?? "none"))
+    })
+
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        if req.path.starts_with("/admin") : return basic_handler(req)
+        return bearer_handler(req)
+    })
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+
+    // Basic auth: missing -> 401 with properly escaped WWW-Authenticate
+    let b_no = http.get(base + "/admin") !!
+    assert(b_no.status == 401)
+    assert((b_no.headers.get("www-authenticate") !? "") == "Basic realm=\"Admin \\\"Panel\\\"\"")
+
+    // Basic auth: wrong password -> 401
+    let b_bad = http.get(base + "/admin", http.Options {
+        headers: http.Headers { "Authorization" => "Basic " + crypto.base64_encode("admin:wrong") }
+    }) !!
+    assert(b_bad.status == 401)
+
+    // Basic auth: valid credentials -> 200
+    let b_ok = http.get(base + "/admin", http.Options {
+        headers: http.Headers { "Authorization" => "Basic " + crypto.base64_encode("admin:hunter2") }
+    }) !!
+    assert(b_ok.status == 200 && b_ok.body == "user=admin")
+
+    // Bearer auth: missing or wrong -> 401
+    let t_no = http.get(base + "/api") !!
+    assert(t_no.status == 401 && (t_no.headers.get("www-authenticate") !? "") == "Bearer realm=\"API\"")
+    let t_bad = http.get(base + "/api", http.Options {
+        headers: http.Headers { "Authorization" => "Bearer nope" }
+    }) !!
+    assert(t_bad.status == 401)
+
+    // Bearer auth: valid (case-insensitive scheme) -> 200
+    let t_ok = http.get(base + "/api", http.Options {
+        headers: http.Headers { "Authorization" => "bearer secret-api-token" }
+    }) !!
+    assert(t_ok.status == 200 && t_ok.body == "tok=secret-api-token")
+
+    server.shutdown()
+    await running !!
+}
+
+test "DirectHandler HTTP: zero-copy chain_direct with rate limit, CORS, cross-origin, bearer auth, cookies, and security headers" {
+    let port: u16 = 19840
+    let limiter = web.RateLimiter.new(5, 60000)
+    let cookie_secret = "direct-cookie-secret"
+    let cookie_key = "direct-cookie-enc-key"
+
+    let inner: http.DirectHandler = fn(req: &http.RequestView, res: http.ResponseWriter) {
+        let hdrs = http.Headers.new()
+        web.apply_security_headers(hdrs)
+        web.apply_cors_headers(req.header_view("origin") !? "", hdrs, web.CorsOptions {
+            allowed_origins: .{ "https://direct.example.com" }
+        })
+        web.apply_cache_control(hdrs, "no-store")
+
+        if req.path.equals("/set-cookies") {
+            let signed = web.sign_cookie("v-alice", cookie_secret) ! {
+                res.send("err", 500)
+                return
+            }
+            let enc = web.encrypt_cookie("v-secret", cookie_key, "enc_v") ! {
+                res.send("err", 500)
+                return
+            }
+            let opts = web.CookieOptions { secure: false }
+            web.set_cookie_header(hdrs, "sig_v", signed, opts)
+            web.set_cookie_header(hdrs, "enc_v", enc, opts)
+            res.send("cookies-set", 200, "text/plain; charset=utf-8", hdrs)
+            return
+        }
+
+        let s = web.get_signed_cookie_view(req, "sig_v", cookie_secret) !? "none"
+        let e = web.get_encrypted_cookie_view(req, "enc_v", cookie_key) !? "none"
+        let tok = (web.bearer_token_view(req) ?? "").to_string()
+        let ip = web.client_ip_view(req, web.ClientIpOptions { trust_proxy: true, trusted_hops: 1 })
+        res.send(s + "|" + e + "|" + tok + "|" + ip, 200, "text/plain; charset=utf-8", hdrs)
+    }
+
+    let direct_stack = web.chain_direct(inner, .{
+        web.cors_preflight_direct_middleware(web.CorsOptions {
+            allowed_origins: .{ "https://direct.example.com" }
+        })
+        web.rate_limit_direct_middleware(limiter, web.RateLimitOptions { trust_proxy: true, trusted_hops: 1 })
+        web.cross_origin_direct_middleware()
+        web.bearer_auth_direct_middleware(web.BearerAuthOptions {
+            verify_fn: fn(t: String) bool { return t == "direct-ok" }
+        })
+    })
+
+    let server = http.Server.new("127.0.0.1", port, direct_stack)
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+
+    // 1. CORS preflight handled directly before auth
+    let pre = http.request("OPTIONS", base + "/data", http.Options {
+        headers: http.Headers {
+            "Origin" => "https://direct.example.com"
+            "Access-Control-Request-Method" => "POST"
+        }
+    }) !!
+    assert(pre.status == 204)
+    assert((pre.headers.get("access-control-allow-origin") !? "") == "https://direct.example.com")
+
+    // 2. Cross-site POST blocked by cross_origin_direct_middleware
+    let xsite = http.post(base + "/data", "", http.Options {
+        headers: http.Headers {
+            "Sec-Fetch-Site" => "cross-site"
+            "Authorization" => "Bearer direct-ok"
+        }
+    }) !!
+    assert(xsite.status == 403)
+
+    // 3. Missing bearer token -> 401
+    let noauth = http.get(base + "/data") !!
+    assert(noauth.status == 401)
+
+    // 4. Authorized request sets signed & encrypted cookies + security/CORS/cache headers
+    let client = http.Client.new()
+    let r1 = client.get(base + "/set-cookies", http.Options {
+        headers: http.Headers {
+            "Authorization" => "Bearer direct-ok"
+            "Origin" => "https://direct.example.com"
+        }
+    }) !!
+    assert(r1.status == 200 && r1.body == "cookies-set")
+    assert((r1.headers.get("x-content-type-options") !? "") == "nosniff")
+    assert((r1.headers.get("cache-control") !? "") == "no-store")
+    assert((r1.headers.get("access-control-allow-origin") !? "") == "https://direct.example.com")
+
+    // 5. Subsequent request reads signed/encrypted cookies via RequestView + client_ip_view
+    let r2 = client.get(base + "/read", http.Options {
+        headers: http.Headers {
+            "Authorization" => "Bearer direct-ok"
+            "X-Forwarded-For" => "9.9.9.9, 198.51.100.42"
+        }
+    }) !!
+    assert(r2.status == 200 && r2.body == "v-alice|v-secret|direct-ok|198.51.100.42")
+
+    client.close()
+    server.shutdown()
+    await running !!
+}
+
+test "Concurrency HTTP: 4-worker server with sharded RateLimiter, sessions, CSRF, CORS, and Request ID" {
+    let port: u16 = 19841
+    let store = web.MemorySessionStore.new()
+    let limiter = web.RateLimiter.new(500, 60000)
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        let sess = web.session(req) ?! return http.Response.empty(500)
+        let rid = web.request_id(req) ?? ""
+        let id_param = req.query_param("n") !? "0"
+        sess.set("n", id_param)
+        return http.Response.text(id_param + ":" + (sess.get("n") ?? "") + ":" + (rid.bytes > 0 ? "ok" : "bad"))
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.request_id_middleware())
+    server.add_middleware(web.security_headers_middleware())
+    server.add_middleware(web.cors_middleware(web.CorsOptions {
+        allowed_origins: .{ "https://multi.example.com" }
+    }))
+    server.add_middleware(web.rate_limit_middleware_with(limiter, web.RateLimitOptions {
+        key_fn: fn(req: http.Request) String {
+            return "worker-key-" + (req.query_param("n") !? "0")
+        }
+    }))
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        secret: "multi-worker-secret"
+        cookie: web.CookieOptions { secure: false }
+    }))
+
+    // Start with 4 worker threads to exercise multi-core thread safety & sharding
+    let running = co server.start(4)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let results = sync.Channel[String].new(24) !!
+    let i: uint = 0
+    while i < 24 {
+        let idx = i
+        co fn() {
+            let resp = http.get(base + "/work?n=" + idx, http.Options {
+                headers: http.Headers { "Origin" => "https://multi.example.com" }
+            }) !!
+            let ok = resp.status == 200
+                && resp.body == ("" + idx) + ":" + idx + ":ok"
+                && (resp.headers.get("access-control-allow-origin") !? "") == "https://multi.example.com"
+                && resp.headers.has("x-request-id")
+            results.send(ok ? "ok" : "fail:" + resp.body) !!
+        }()
+        i++
+    }
+
+    let j: uint = 0
+    while j < 24 {
+        let r = results.recv() !!
+        assert(r == "ok")
+        j++
+    }
+    assert(store.count() == 24)
+    assert(limiter.count() == 24)
+
+    server.shutdown()
+    await running !!
+}

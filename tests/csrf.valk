@@ -140,3 +140,189 @@ test "CSRF HTTP: custom field_name and auto-generated secret" {
     server.shutdown()
     await running !!
 }
+
+
+test "CSRF HTTP: rotation, fallback_secrets, exempt_prefixes, exempt_fn, custom on_error, hidden_input_into, multipart, and nested" {
+    let port: u16 = 19832
+
+    let inner_csrf = web.apply(web.csrf_middleware(web.CsrfOptions {
+        secret: "inner-csrf-secret"
+        cookie_name: "inner_csrf"
+        cookie: web.CookieOptions { secure: false }
+    }), fn(req: http.Request) http.Response {
+        return http.Response.text(web.csrf_token(req) ?? "")
+    })
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        if req.path == "/token" {
+            let buf = ByteBuffer.new()
+            let n = web.csrf_hidden_input_into(req, buf) ! return http.Response.empty(500)
+            let tok = web.csrf_token(req) ?? ""
+            return http.Response.text(tok + "\n" + n + "\n" + buf.into_string())
+        }
+        if req.path == "/rotate" {
+            let before = web.csrf_token(req) ?? ""
+            let after = web.rotate_csrf_token(req) ?? ""
+            return http.Response.text(before + "->" + after)
+        }
+        if req.path == "/nested" {
+            let before = web.csrf_token(req) ?? ""
+            let _ = inner_csrf(req)
+            let after = web.csrf_token(req) ?? ""
+            return http.Response.text(before == after ? "preserved" : "clobbered")
+        }
+        return http.Response.text("ok:" + req.path)
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.csrf_middleware(web.CsrfOptions {
+        secret: "csrf-new-secret"
+        fallback_secrets: .{ "csrf-old-secret" }
+        cookie: web.CookieOptions { secure: false }
+        exempt_prefixes: .{ "/webhooks" }
+        exempt_fn: fn(req: http.Request) bool {
+            return isset(web.bearer_token(req))
+        }
+        on_error: fn(req: http.Request, reason: String) http.Response {
+            let _ = req
+            return http.Response.json("{\"error\":\"" + reason + "\"}", 403)
+        }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    // 1. Exempt prefix succeeds WITHOUT setting a CSRF cookie
+    let r_wh = http.post(base + "/webhooks/stripe", "{}") !!
+    assert(r_wh.status == 200 && !isset(find_cookie(r_wh, "_csrf")))
+
+    // 2. exempt_fn skips CSRF for Bearer-authenticated API call
+    let r_api = http.post(base + "/api/items", "{}", http.Options {
+        headers: http.Headers { "Authorization" => "Bearer api-tok-123" }
+    }) !!
+    assert(r_api.status == 200 && !isset(find_cookie(r_api, "_csrf")))
+
+    // 3. Custom on_error returns JSON 403
+    let r_err = http.post(base + "/api/items", "{}") !!
+    assert(r_err.status == 403 && r_err.body.starts_with("{\"error\":"))
+
+    // 4. Streaming csrf_hidden_input_into + rotate_csrf_token
+    let r_tok = client.get(base + "/token") !!
+    let parts = r_tok.body.split("\n")
+    let tok1 = parts.get(0) !!
+    let len_str = parts.get(1) !!
+    let html_in = parts.get(2) !!
+    assert(len_str.to_uint() !! == html_in.bytes)
+    assert(html_in == "<input type=\"hidden\" name=\"_csrf\" value=\"" + tok1 + "\">")
+
+    // 5. multipart/form-data submission with _csrf field
+    let boundary = "----ValkTestBoundary"
+    let mp_body = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n" + tok1 + "\r\n--" + boundary + "--\r\n"
+    let r_mp = client.post(base + "/upload", mp_body, http.Options {
+        headers: http.Headers { "Content-Type" => "multipart/form-data; boundary=" + boundary }
+    }) !!
+    assert(r_mp.status == 200 && r_mp.body == "ok:/upload")
+
+    // 6. rotate_csrf_token updates token & cookie
+    let r_rot = client.post(base + "/rotate", "", http.Options {
+        headers: http.Headers { "X-CSRF-Token" => tok1 }
+    }) !!
+    assert(r_rot.status == 200)
+    let rot_parts = r_rot.body.split("->")
+    let tok2 = rot_parts.get(1) !!
+    assert(tok2.bytes > 20 && tok2 != tok1)
+    assert(isset(find_cookie(r_rot, "_csrf")))
+
+    // 7. Fallback secret cookie is accepted and automatically re-signed with primary secret
+    let legacy_tok = "legacy-csrf-token-val-12345"
+    let legacy_cookie = web.sign_cookie(legacy_tok, "csrf-old-secret") !!
+    let r_fb = http.post(base + "/submit", "", http.Options {
+        headers: http.Headers {
+            "Cookie" => "_csrf=" + legacy_cookie
+            "X-CSRF-Token" => legacy_tok
+        }
+    }) !!
+    assert(r_fb.status == 200)
+    let rekeyed_c = find_cookie(r_fb, "_csrf") ?! panic("expected re-signed csrf cookie")
+    assert(web.verify_cookie(rekeyed_c.value, "csrf-new-secret") !! == legacy_tok)
+
+    // 8. Nested csrf_middleware preserves outer token
+    let r_nest = client.get(base + "/nested") !!
+    assert(r_nest.status == 200 && r_nest.body == "preserved")
+
+    client.close()
+    server.shutdown()
+    await running !!
+}
+
+test "CSRF HTTP: cross_origin_protection_middleware (Fetch Metadata & Origin vs Host)" {
+    let port: u16 = 19833
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        return http.Response.text("ok:" + req.method)
+    })
+    server.add_middleware(web.cross_origin_protection_middleware(web.CrossOriginOptions {
+        allowed_origins: .{ "https://partner.example.com" }
+        exempt_prefixes: .{ "/public-hook" }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+
+    // Safe GET always allowed even cross-site
+    let r_get = http.get(base + "/", http.Options {
+        headers: http.Headers { "Sec-Fetch-Site" => "cross-site" }
+    }) !!
+    assert(r_get.status == 200)
+
+    // Unsafe POST with Sec-Fetch-Site: same-origin or none -> allowed
+    let r_so = http.post(base + "/act", "", http.Options {
+        headers: http.Headers { "Sec-Fetch-Site" => "same-origin" }
+    }) !!
+    assert(r_so.status == 200)
+    let r_none = http.post(base + "/act", "", http.Options {
+        headers: http.Headers { "Sec-Fetch-Site" => "none" }
+    }) !!
+    assert(r_none.status == 200)
+
+    // Unsafe POST with Sec-Fetch-Site: cross-site or same-site -> blocked 403
+    let r_cs = http.post(base + "/act", "", http.Options {
+        headers: http.Headers { "Sec-Fetch-Site" => "cross-site", "Origin" => "https://evil.example" }
+    }) !!
+    assert(r_cs.status == 403)
+    let r_ss = http.post(base + "/act", "", http.Options {
+        headers: http.Headers { "Sec-Fetch-Site" => "same-site", "Origin" => "https://sub.example.com" }
+    }) !!
+    assert(r_ss.status == 403)
+
+    // Trusted Origin in allowed_origins -> allowed
+    let r_trusted = http.post(base + "/act", "", http.Options {
+        headers: http.Headers { "Sec-Fetch-Site" => "cross-site", "Origin" => "https://partner.example.com" }
+    }) !!
+    assert(r_trusted.status == 200)
+
+    // No Sec-Fetch-Site: matching Origin vs Host allowed, mismatched Origin and Origin: null blocked
+    let r_match_host = http.post(base + "/act", "", http.Options {
+        headers: http.Headers { "Origin" => "http://127.0.0.1:" + port }
+    }) !!
+    assert(r_match_host.status == 200)
+    let r_bad_orig = http.post(base + "/act", "", http.Options {
+        headers: http.Headers { "Origin" => "https://attacker.test" }
+    }) !!
+    assert(r_bad_orig.status == 403)
+    let r_null_orig = http.post(base + "/act", "", http.Options {
+        headers: http.Headers { "Origin" => "null" }
+    }) !!
+    assert(r_null_orig.status == 403)
+
+    // Exempt prefix passes through
+    let r_ex = http.post(base + "/public-hook/cb", "", http.Options {
+        headers: http.Headers { "Sec-Fetch-Site" => "cross-site" }
+    }) !!
+    assert(r_ex.status == 200)
+
+    server.shutdown()
+    await running !!
+}

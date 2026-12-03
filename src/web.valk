@@ -1,9 +1,11 @@
 use valk.crypto
+use valk.html
 use valk.http
+use valk.io
 
 /// Thrown when signing, verifying, encrypting, or decrypting a cookie fails.
 ///
-/// - `invalid(message)`: the cookie text is missing, malformed, or not valid base64url.
+/// - `invalid(message)`: the cookie text is missing, malformed, exceeds size limits, or is not valid base64url.
 /// - `signature(message)`: the HMAC signature does not match the payload and secret.
 /// - `decrypt(message)`: AEAD decryption or authentication tag verification failed.
 /// - `key(message)`: the signing secret or encryption key is empty.
@@ -34,6 +36,9 @@ use valk.http
 /// A thread-safe HTTP middleware compatible with `valk.http.Server.add_middleware`.
 + type Middleware (atomic fn(http.Request, Handler)(http.Response))
 
+/// A thread-safe zero-copy HTTP middleware compatible with `valk.http.DirectHandler`.
++ type DirectMiddleware (atomic fn(&http.RequestView, http.ResponseWriter, http.DirectHandler)())
+
 /// Wraps `handler` with a single `middleware`, returning a new `Handler`.
 ///
 /// Useful for applying middleware to individual `valk.http.Router` routes.
@@ -55,42 +60,364 @@ use valk.http
     return current
 }
 
+/// Wraps a zero-copy `valk.http.DirectHandler` with a single `DirectMiddleware`.
++ fn apply_direct(middleware: DirectMiddleware, handler: http.DirectHandler) http.DirectHandler {
+    return fn(req: &http.RequestView, res: http.ResponseWriter) {
+        middleware(req, res, handler)
+    }
+}
+
+/// Wraps a zero-copy `valk.http.DirectHandler` in `middlewares`, with the first middleware running outermost.
++ fn chain_direct(handler: http.DirectHandler, middlewares: Array[DirectMiddleware]) http.DirectHandler {
+    let current = handler
+    let i = middlewares.length
+    while i > 0 {
+        i--
+        let mw = middlewares.get(i) ! break
+        current = apply_direct(mw, current)
+    }
+    return current
+}
+
+/// Escapes HTML special characters (`&`, `"`, `'`, `<`, `>`) for safe embedding in HTML text
+/// and quoted attribute values.
++ fn html_escape(text: local &[u8]) String {
+    return html.escape(text)
+}
+
+/// Writes `text` with HTML special characters (`&`, `"`, `'`, `<`, `>`) escaped to `out`,
+/// returning the number of bytes written.
++ fn html_escape_into(text: local &[u8], out: io.Writer) uint !io.IoError {
+    return html.escape_into(text, out) !>
+}
+
+/// Returns whether `target` is a safe relative same-origin redirect path.
+///
+/// Rejects empty strings, absolute URLs (`https://...`), protocol-relative URLs (`//evil.com`),
+/// backslash tricks (`/\evil.com` or any `\`), and any ASCII control characters (`\r`, `\n`,
+/// `\t`, `\0`) to prevent open-redirect and header-injection vulnerabilities.
++ fn is_safe_redirect(target: local &[u8]) bool {
+    if target.length == 0 || target[0] != '/' : return false
+    if target.length >= 2 && (target[1] == '/' || target[1] == '\\') : return false
+    if target.has_ascii_control(false) : return false
+    let i: uint = 0
+    while i < target.length {
+        if target[i] == '\\' : return false
+        i++
+    }
+    return true
+}
+
+/// Configuration for extracting the client IP address from requests behind reverse proxies.
+///
+/// **Security note**: Only enable `trust_proxy: true` when your server is deployed behind a
+/// trusted reverse proxy that sets or appends forwarding headers. Taking the leftmost
+/// `X-Forwarded-For` address is spoofable by arbitrary clients; prefer `trusted_hops` (which
+/// counts trusted proxies from the right, defaulting to `1`) or an explicit proxy-overwritten
+/// `client_ip_header` (such as `"CF-Connecting-IP"` or `"X-Real-IP"`).
++ class ClientIpOptions {
+    /// When false (default), ignores proxy headers and always returns `peer_address.ip()`.
+    + trust_proxy: bool (false)
+    /// Number of trusted reverse-proxy hops appending to `X-Forwarded-For` from the right;
+    /// defaults to `1` (the rightmost entry appended by your immediate proxy).
+    /// Setting `0` disables `X-Forwarded-For` extraction even when `trust_proxy` is true.
+    + trusted_hops: uint (1)
+    /// Optional single-value header overwritten by your reverse proxy (for example
+    /// `"CF-Connecting-IP"` or `"X-Real-IP"`). Checked before `X-Forwarded-For` when set
+    /// and `trust_proxy` is true.
+    + client_ip_header: String ("")
+}
+
+/// Extracts the client IP address from `req` using `options` (defaults to `req.peer_address.ip()`).
+///
+/// When `trust_proxy` is true, checks `client_ip_header` first (if configured), then selects
+/// the `trusted_hops`-th address from the right across all `X-Forwarded-For` headers, falling
+/// back to `req.peer_address.ip()`.
++ fn client_ip(req: http.Request, options: ?ClientIpOptions (null)) String {
+    if !isset(options) || !options.trust_proxy : return req.peer_address.ip()
+    return extract_client_ip_req(req, options.trusted_hops, options.client_ip_header)
+}
+
+/// Extracts the client IP address from a zero-copy `http.RequestView` using `options`.
++ fn client_ip_view(req: &http.RequestView, options: ?ClientIpOptions (null)) String {
+    if !isset(options) || !options.trust_proxy : return req.peer_address.ip()
+    return extract_client_ip_req_view(req, options.trusted_hops, options.client_ip_header)
+}
+
+fn extract_client_ip_req(req: http.Request, trusted_hops: uint, client_ip_header: String) String {
+    if client_ip_header.bytes > 0 {
+        let hv = req.header(client_ip_header) !? ""
+        let trimmed = trim_ascii_ws(hv)
+        if trimmed.length > 0 : return trimmed.to_string()
+    }
+    if trusted_hops > 0 {
+        let all_xff = req.headers().get_all("x-forwarded-for")
+        if all_xff.length == 1 {
+            let first = all_xff.get(0) !? ""
+            let found = extract_xff_from_right(first, trusted_hops)
+            if found.length > 0 : return found.to_string()
+        } else if all_xff.length > 1 {
+            let found = extract_xff_multi_from_right(all_xff, trusted_hops)
+            if found.bytes > 0 : return found
+        }
+    }
+    return req.peer_address.ip()
+}
+
+fn extract_client_ip_req_view(req: &http.RequestView, trusted_hops: uint, client_ip_header: String) String {
+    if client_ip_header.bytes > 0 {
+        let hv = req.header_view(client_ip_header) !? ""
+        let trimmed = trim_ascii_ws(hv)
+        if trimmed.length > 0 : return trimmed.to_string()
+    }
+    if trusted_hops > 0 {
+        let all_xff = req.headers().get_all("x-forwarded-for")
+        if all_xff.length == 1 {
+            let first = all_xff.get(0) !? ""
+            let found = extract_xff_from_right(first, trusted_hops)
+            if found.length > 0 : return found.to_string()
+        } else if all_xff.length > 1 {
+            let found = extract_xff_multi_from_right(all_xff, trusted_hops)
+            if found.bytes > 0 : return found
+        }
+    }
+    return req.peer_address.ip()
+}
+
+// Picks the `hops`-th non-empty comma-separated token from the right of `xff` (1-indexed).
+// If fewer than `hops` non-empty tokens exist, returns the leftmost non-empty token.
+fn extract_xff_from_right(xff: local &[u8], hops: uint) local &[u8] {
+    if hops == 0 || xff.length == 0 : return ""
+    let end = xff.length
+    let seen: uint = 0
+    let last_non_empty: local &[u8] = ""
+    while true {
+        let comma: uint = end
+        let found_comma = false
+        while comma > 0 {
+            comma--
+            if xff[comma] == ',' {
+                found_comma = true
+                break
+            }
+        }
+        let seg_start = found_comma ? comma + 1 : 0
+        let seg = trim_ascii_ws(xff.view(seg_start, end - seg_start))
+        if seg.length > 0 {
+            last_non_empty = seg
+            seen++
+            if seen == hops : return seg
+        }
+        if !found_comma : break
+        end = comma
+    }
+    return last_non_empty
+}
+
+fn extract_xff_multi_from_right(headers: Array[String], hops: uint) String {
+    if hops == 0 || headers.length == 0 : return ""
+    let seen: uint = 0
+    let last_non_empty = ""
+    let idx = headers.length
+    while idx > 0 {
+        idx--
+        let xff = headers.get(idx) ! continue
+        let end = xff.bytes
+        while true {
+            let comma = end
+            let found_comma = false
+            while comma > 0 {
+                comma--
+                if xff[comma] == ',' {
+                    found_comma = true
+                    break
+                }
+            }
+            let seg_start = found_comma ? comma + 1 : 0
+            let seg = trim_ascii_ws(xff.view(seg_start, end - seg_start))
+            if seg.length > 0 {
+                last_non_empty = seg.to_string()
+                seen++
+                if seen == hops : return last_non_empty
+            }
+            if !found_comma : break
+            end = comma
+        }
+    }
+    return last_non_empty
+}
+
 // Per-request pointer identity, valid for the lifetime of the in-flight handler call
 fn request_key(req: http.Request) uint {
     return req.@cast(uint)
 }
 
-fn base64url_encode(data: String) String {
-    let text = crypto.base64_encode(data)
-    let out = ByteBuffer.new(text.bytes)
-    each text as ch {
-        if ch == '=' : continue
-        if ch == '+' : out.write_byte('-')
-        else if ch == '/' : out.write_byte('_')
-        else : out.write_byte(ch)
-    }
-    return out.into_string()
+// Saturating unsigned arithmetic helpers to prevent silent wraparound on TTLs/windows
+fn sat_add_uint(a: uint, b: uint) uint {
+    if b > uint.$max - a : return uint.$max
+    return a + b
 }
 
-fn base64url_decode(text: String) String !CookieError {
-    let out = ByteBuffer.new(text.bytes + 4)
-    let padding: uint = 0
-    each text as ch {
-        if padding > 0 && ch != '=' : throw .invalid("Invalid base64url encoding")
-        if ch == '-' : out.write_byte('+')
-        else if ch == '_' : out.write_byte('/')
-        else if ch == '=' : padding++
-        else if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') : out.write_byte(ch)
-        else : throw .invalid("Invalid base64url encoding")
+fn sat_mul_uint(a: uint, b: uint) uint {
+    if a == 0 || b == 0 : return 0
+    if a > uint.$max / b : return uint.$max
+    return a * b
+}
+
+fn clamp_uint_to_int(v: uint) int {
+    let max_i = int.$max.to(uint)
+    if v > max_i : return int.$max
+    return v.to(int)
+}
+
+fn trim_ascii_ws(data: local &[u8]) local &[u8] {
+    let start: uint = 0
+    let end = data.length
+    while start < end && (data[start] == ' ' || data[start] == '\t') : start++
+    while end > start && (data[end - 1] == ' ' || data[end - 1] == '\t') : end--
+    return data.view(start, end - start)
+}
+
+// Base64url (RFC 4648 §5, unpadded on encode, strict canonical padding on decode)
+value B64URL_ALPHABET ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+fn base64url_encoded_size(length: uint) uint {
+    let full = length / 3
+    let rem = length % 3
+    return full * 4 + (rem == 0 ? 0 : rem + 1)
+}
+
+fn base64url_decoded_size(length: uint) uint {
+    return (length / 4) * 3 + (length % 4 == 0 ? 0 : (length % 4) - 1)
+}
+
+fn base64url_encode_in(data: local &[u8], out: local mut &[u8]) uint {
+    let needed = base64url_encoded_size(data.length)
+    if out.length < needed : panic("base64url_encode_in: output buffer too small")
+    if data.length == 0 : return 0
+
+    let full_in = (data.length / 3) * 3
+    let full_out = (data.length / 3) * 4
+    if full_in > 0 {
+        crypto.base64_encode_in(data.view(0, full_in), out.view(0, full_out))
+        let i: uint = 0
+        while i < full_out {
+            let ch = out[i]
+            if ch == '+' : out[i] = '-'
+            else if ch == '/' : out[i] = '_'
+            i++
+        }
     }
-    if padding > 2 : throw .invalid("Invalid base64url encoding")
-    while out.length % 4 != 0 : out.write_byte('=')
-    return crypto.base64_decode(out) ! {
-        throw .invalid("Invalid base64url encoding")
+
+    let rem = data.length - full_in
+    if rem == 1 {
+        let b0 = data[full_in].to(uint)
+        out[full_out] = B64URL_ALPHABET[b0 >> 2]
+        out[full_out + 1] = B64URL_ALPHABET[(b0 & 0x03) << 4]
+    } else if rem == 2 {
+        let b0 = data[full_in].to(uint)
+        let b1 = data[full_in + 1].to(uint)
+        out[full_out] = B64URL_ALPHABET[b0 >> 2]
+        out[full_out + 1] = B64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)]
+        out[full_out + 2] = B64URL_ALPHABET[(b1 & 0x0F) << 2]
     }
+    return needed
+}
+
+fn b64url_val(ch: u8) u8 {
+    if ch >= 'A' && ch <= 'Z' : return ch - 'A'
+    if ch >= 'a' && ch <= 'z' : return ch - 'a' + 26
+    if ch >= '0' && ch <= '9' : return ch - '0' + 52
+    if ch == '-' : return 62
+    if ch == '_' : return 63
+    return 255
+}
+
+fn base64url_decode_in(text: local &[u8], out: local mut &[u8]) uint !CookieError {
+    let total = text.length
+    if total == 0 : return 0
+
+    let data_len = total
+    let pad: uint = 0
+    while data_len > 0 && text[data_len - 1] == '=' {
+        data_len--
+        pad++
+    }
+    if pad > 0 {
+        if total % 4 != 0 || pad > 2 : throw .invalid("Invalid base64url padding")
+    }
+    let rem = data_len % 4
+    if rem == 1 : throw .invalid("Invalid base64url encoding")
+
+    let full_quads = data_len / 4
+    let out_len = full_quads * 3 + (rem == 0 ? 0 : rem - 1)
+    if out.length < out_len : panic("base64url_decode_in: output buffer too small")
+
+    let i: uint = 0
+    let o: uint = 0
+    let full_end = full_quads * 4
+    while i < full_end {
+        let a = b64url_val(text[i])
+        let b = b64url_val(text[i + 1])
+        let c = b64url_val(text[i + 2])
+        let d = b64url_val(text[i + 3])
+        if (a | b | c | d) >= 64 : throw .invalid("Invalid base64url encoding")
+        out[o] = ((a << 2) | (b >> 4)).to(u8)
+        out[o + 1] = (((b & 0x0F) << 4) | (c >> 2)).to(u8)
+        out[o + 2] = (((c & 0x03) << 6) | d).to(u8)
+        i += 4
+        o += 3
+    }
+
+    if rem == 2 {
+        let a = b64url_val(text[i])
+        let b = b64url_val(text[i + 1])
+        if (a | b) >= 64 || (b & 0x0F) != 0 : throw .invalid("Invalid base64url encoding")
+        out[o] = ((a << 2) | (b >> 4)).to(u8)
+    } else if rem == 3 {
+        let a = b64url_val(text[i])
+        let b = b64url_val(text[i + 1])
+        let c = b64url_val(text[i + 2])
+        if (a | b | c) >= 64 || (c & 0x03) != 0 : throw .invalid("Invalid base64url encoding")
+        out[o] = ((a << 2) | (b >> 4)).to(u8)
+        out[o + 1] = (((b & 0x0F) << 4) | (c >> 2)).to(u8)
+    }
+    return out_len
+}
+
+fn base64url_encode(data: local &[u8]) String {
+    let needed = base64url_encoded_size(data.length)
+    if needed == 0 : return ""
+    if needed <= 256 {
+        let stack_buf: [u8 x 256] = { 0... }
+        let n = base64url_encode_in(data, &stack_buf)
+        return (&stack_buf[0 .. n]).to_string()
+    }
+    let heap_buf = [u8]{ 0 x needed }
+    let n = base64url_encode_in(data, heap_buf)
+    return heap_buf.view(0, n).to_string()
+}
+
+fn base64url_decode(text: local &[u8]) String !CookieError {
+    if text.length == 0 : return ""
+    let max_out = base64url_decoded_size(text.length)
+    if max_out <= 256 {
+        let stack_buf: [u8 x 256] = { 0... }
+        let n = base64url_decode_in(text, &stack_buf) !>
+        return (&stack_buf[0 .. n]).to_string()
+    }
+    let heap_buf = [u8]{ 0 x max_out }
+    let n = base64url_decode_in(text, heap_buf) !>
+    return heap_buf.view(0, n).to_string()
 }
 
 fn random_token(num_bytes: uint) String {
+    if num_bytes <= 64 {
+        let raw: [u8 x 64] = { 0... }
+        let raw_view: local mut &[u8] = &raw[0 .. num_bytes]
+        crypto.random_bytes_in(raw_view)
+        return base64url_encode(raw_view)
+    }
     return base64url_encode(crypto.random_bytes(num_bytes))
 }
 
@@ -99,4 +426,61 @@ fn split_first_byte(text: String, sep: u8) (String, String) !LookupError {
     let left = text.range(0, idx)
     let right = text.range(idx + 1, text.bytes - idx - 1)
     return (left, right)
+}
+
+fn split_first_byte_view(data: local &[u8], sep: u8) (local &[u8], local &[u8]) !LookupError {
+    let idx = data.index_of_byte(sep) !>
+    return (data.view(0, idx), data.view(idx + 1, data.length - idx - 1))
+}
+
+// Zero-allocation line scanner over a `\n`-joined list of non-empty entries
+fn joined_contains_exact(joined: local &[u8], needle: local &[u8]) bool {
+    if joined.length == 0 || needle.length == 0 : return false
+    let pos: uint = 0
+    while pos < joined.length {
+        let end = joined.index_of_byte('\n', pos) !? joined.length
+        let part = joined.view(pos, end - pos)
+        if part.length == needle.length && part.equals(needle) : return true
+        pos = end + 1
+    }
+    return false
+}
+
+fn joined_contains_ignore_case(joined: local &[u8], needle: local &[u8]) bool {
+    if joined.length == 0 || needle.length == 0 : return false
+    let pos: uint = 0
+    while pos < joined.length {
+        let end = joined.index_of_byte('\n', pos) !? joined.length
+        let part = joined.view(pos, end - pos)
+        if part.length == needle.length && part.equals_ignore_ascii_case(needle) : return true
+        pos = end + 1
+    }
+    return false
+}
+
+fn joined_has_prefix_match(joined: local &[u8], path: local &[u8]) bool {
+    if joined.length == 0 || path.length == 0 : return false
+    let pos: uint = 0
+    while pos < joined.length {
+        let end = joined.index_of_byte('\n', pos) !? joined.length
+        let pfx = joined.view(pos, end - pos)
+        if pfx.length > 0 && path.length >= pfx.length && path.starts_with(pfx) {
+            if path.length == pfx.length || pfx[pfx.length - 1] == '/' || path[pfx.length] == '/' {
+                return true
+            }
+        }
+        pos = end + 1
+    }
+    return false
+}
+
+fn fnv1a_bytes(data: local &[u8]) uint {
+    let h: uint = 14695981039346656037
+    let i: uint = 0
+    while i < data.length {
+        h ^= data[i].to(uint)
+        h *= 1099511628211
+        i++
+    }
+    return h
 }

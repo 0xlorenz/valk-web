@@ -10,8 +10,24 @@ Namespaces: [main](#main)
 ## Aliases for 'main'
 
 ```js
+// Default maximum number of cookies parsed from a single `Cookie` request header.
++ value DEFAULT_MAX_COOKIES (128)
+// Default maximum number of keys tracked simultaneously by a `RateLimiter`.
++ value DEFAULT_MAX_RATE_LIMIT_ENTRIES (100000)
+// Default maximum number of sessions stored in a `MemorySessionStore`.
++ value DEFAULT_MAX_SESSIONS (100000)
+type DirectMiddleware (atomic fn(&RequestView, ResponseWriter, atomic fn(&RequestView, ResponseWriter)())())
 type Handler (atomic fn(Request)(Response))
+// Maximum browser cookie size per RFC 6265 (4096 bytes).
++ value MAX_SESSION_COOKIE_BYTES (4096)
 type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
+```
+
+## Enums for 'main'
+
+```js
+// Rate-limiting algorithm used by `RateLimiter`.
++ enum RateLimitStrategy { fixed_window, sliding_window }
 ```
 
 ## Functions for 'main'
@@ -19,32 +35,108 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 ```js
 // Wraps `handler` with a single `middleware`, returning a new `Handler`.
 + fn apply(middleware: atomic fn(Request, atomic fn(Request)(Response))(Response), handler: atomic fn(Request)(Response)) atomic fn(Request)(Response)
+// Applies `Cache-Control: <value>` onto `headers` when no `Cache-Control` header is already set.
++ fn apply_cache_control(headers: Headers, value: String) void
+// Applies CORS headers (and `Vary: Origin`) to `headers` for a non-preflight response, useful inside zero-copy `http.DirectHandler` endpoints.
++ fn apply_cors_headers(origin: local &[u8], headers: Headers, options: ?CorsOptions (null)) void
+// Wraps a zero-copy `valk.http.DirectHandler` with a single `DirectMiddleware`.
++ fn apply_direct(middleware: atomic fn(&RequestView, ResponseWriter, atomic fn(&RequestView, ResponseWriter)())(), handler: atomic fn(&RequestView, ResponseWriter)()) atomic fn(&RequestView, ResponseWriter)()
+// Applies `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` (and `Retry-After` when blocked) onto `headers` without overwriting headers already set by a handler.
++ fn apply_rate_limit_headers(headers: Headers, result: RateLimitResult) void
+// Applies configured security headers onto `headers` without overwriting existing headers.
++ fn apply_security_headers(headers: Headers, options: ?SecurityHeaders (null)) void
+// Zero-copy `DirectMiddleware` HTTP Basic authentication for `http.DirectHandler`.
++ fn basic_auth_direct_middleware(options: BasicAuthOptions) atomic fn(&RequestView, ResponseWriter, atomic fn(&RequestView, ResponseWriter)())()
+// Creates an HTTP Basic authentication middleware using constant-time credential comparison and emitting `401 Unauthorized` with a `WWW-Authenticate: Basic realm="..."` header.
++ fn basic_auth_middleware(options: BasicAuthOptions) atomic fn(Request, atomic fn(Request)(Response))(Response)
+// Returns the authenticated HTTP Basic username attached to `req` by `basic_auth_middleware`, or `null` if unauthenticated or middleware is not active.
++ fn basic_auth_user(req: Request) ?String
+// Zero-copy `DirectMiddleware` Bearer token authentication for `http.DirectHandler`.
++ fn bearer_auth_direct_middleware(options: BearerAuthOptions) atomic fn(&RequestView, ResponseWriter, atomic fn(&RequestView, ResponseWriter)())()
+// Creates a Bearer token authentication middleware checking `Authorization: Bearer <token>` via `options.verify_fn` and responding with `401 Unauthorized` + `WWW-Authenticate: Bearer`.
++ fn bearer_auth_middleware(options: BearerAuthOptions) atomic fn(Request, atomic fn(Request)(Response))(Response)
+// Extracts the Bearer token from `Authorization: Bearer <token>` on `req`, or `null` when absent.
++ fn bearer_token(req: Request) ?String
+// Zero-copy extraction of the Bearer token from `Authorization: Bearer <token>` on `&http.RequestView`.
++ fn bearer_token_view(req: &RequestView) ?local &[u8]
+// Creates a middleware that sets `Cache-Control: <value>` on responses that do not already define their own `Cache-Control` header.
++ fn cache_control_middleware(value: String) atomic fn(Request, atomic fn(Request)(Response))(Response)
 // Wraps `handler` in `middlewares`, with the first middleware running outermost.
 + fn chain(handler: atomic fn(Request)(Response), middlewares: Array[atomic fn(Request, atomic fn(Request)(Response))(Response)]) atomic fn(Request)(Response)
+// Wraps a zero-copy `valk.http.DirectHandler` in `middlewares`, with the first middleware running outermost.
++ fn chain_direct(handler: atomic fn(&RequestView, ResponseWriter)(), middlewares: Array[atomic fn(&RequestView, ResponseWriter, atomic fn(&RequestView, ResponseWriter)())()]) atomic fn(&RequestView, ResponseWriter)()
 // Expires cookie `name` on `res` using the path, domain, and flags from `options`.
 + fn clear_cookie(res: Response, name: String, options: ?CookieOptions (null)) void
-// Creates a CORS middleware supporting exact origin lists, `"*"`, custom origin predicates, credentialed requests, `Vary: Origin`, and automatic `OPTIONS` preflight responses.
+// Appends an expired `Set-Cookie` header to `headers` (useful with `http.DirectHandler`).
++ fn clear_cookie_header(headers: Headers, name: String, options: ?CookieOptions (null)) void
+// Extracts the client IP address from `req` using `options` (defaults to `req.peer_address.ip()`).
++ fn client_ip(req: Request, options: ?ClientIpOptions (null)) String
+// Extracts the client IP address from a zero-copy `http.RequestView` using `options`.
++ fn client_ip_view(req: &RequestView, options: ?ClientIpOptions (null)) String
+// Creates a CORS middleware supporting exact origin lists, `"*"`, custom origin predicates, credentialed requests, spec-compliant `Vary: Origin` (including on requests without an `Origin` header when origin matching is dynamic), and automatic `OPTIONS` preflight responses.
 + fn cors_middleware(options: ?CorsOptions (null)) atomic fn(Request, atomic fn(Request)(Response))(Response)
+// Zero-copy `DirectMiddleware` that answers CORS `OPTIONS` preflight requests directly without allocating an `http.Request`, delegating all non-preflight requests to `next`.
++ fn cors_preflight_direct_middleware(options: ?CorsOptions (null)) atomic fn(&RequestView, ResponseWriter, atomic fn(&RequestView, ResponseWriter)())()
+// Zero-copy `DirectMiddleware` version of `cross_origin_protection_middleware` for `http.DirectHandler`.
++ fn cross_origin_direct_middleware(options: ?CrossOriginOptions (null)) atomic fn(&RequestView, ResponseWriter, atomic fn(&RequestView, ResponseWriter)())()
+// Creates a cookie-less Fetch Metadata (`Sec-Fetch-Site` / `Origin`) CSRF protection middleware.
++ fn cross_origin_protection_middleware(options: ?CrossOriginOptions (null)) atomic fn(Request, atomic fn(Request)(Response))(Response)
 // Returns an HTML hidden input element carrying the request's CSRF token: `<input type="hidden" name="_csrf" value="...">`.
 + fn csrf_hidden_input(req: Request) String
+// Writes the HTML hidden input element carrying the request's CSRF token directly to `out`, returning the number of bytes written (0 when `csrf_middleware` is not active for `req`).
++ fn csrf_hidden_input_into(req: Request, out: Writer) uint !io:IoError
 // Creates a signed double-submit cookie CSRF protection middleware.
 + fn csrf_middleware(options: ?CsrfOptions (null)) atomic fn(Request, atomic fn(Request)(Response))(Response)
-// Returns the CSRF token associated with `req` by `csrf_middleware`, or `null` if `csrf_middleware` is not active for this request.
+// Returns the CSRF token associated with `req` by `csrf_middleware`, or `null` if `csrf_middleware` is not active for this request (or the request was exempt).
 + fn csrf_token(req: Request) ?String
 // Decrypts and verifies a token produced by `encrypt_cookie`.
-+ fn decrypt_cookie(token: String, key: String, aad: String ("")) String !CookieError
++ fn decrypt_cookie(token: local &[u8], key: local &[u8], aad: local &[u8] ("")) String !CookieError
+// Decrypts a token produced by `encrypt_cookie` against a list of candidate `keys` (for zero-downtime key rotation), trying each non-empty key in order.
++ fn decrypt_cookie_any(token: local &[u8], keys: Array[String], aad: local &[u8] ("")) String !CookieError
+// Iterates over cookies in `header` without allocating Strings or a Map.
++ fn each_cookie(header: local &[u8], callback: fn(local &[u8], local &[u8])(bool), max_cookies: uint (DEFAULT_MAX_COOKIES)) void
 // Encrypts and authenticates `value` with AES-256-GCM using a key derived from `key` and a fresh random 12-byte nonce, returning a cookie-safe base64url token.
-+ fn encrypt_cookie(value: String, key: String, aad: String ("")) String !CookieError
++ fn encrypt_cookie(value: local &[u8], key: local &[u8], aad: local &[u8] ("")) String !CookieError
+// Finds the first cookie named `name` inside a raw `Cookie` header without allocating.
++ fn find_cookie_view(header: local &[u8], name: local &[u8], max_cookies: uint (DEFAULT_MAX_COOKIES)) ?local &[u8]
 // Formats a `Set-Cookie` header value for `name` and `value` with `options`.
 + fn format_set_cookie(name: String, value: String, options: ?CookieOptions (null)) String
+// Writes a formatted `Set-Cookie` header value for `name` and `value` directly to `out`, returning the bytes written (0 when `name` or `value` is invalid).
++ fn format_set_cookie_into(name: local &[u8], value: local &[u8], out: Writer, options: ?CookieOptions (null)) uint !io:IoError
 // Reads and decrypts encrypted cookie `name` (with `name` as AAD) from `req`.
-+ fn get_encrypted_cookie(req: Request, name: String, key: String) String !CookieError
-// Reads and verifies signed cookie `name` from `req`.
-+ fn get_signed_cookie(req: Request, name: String, secret: String) String !CookieError
++ fn get_encrypted_cookie(req: Request, name: String, key: local &[u8]) String !CookieError
+// Reads and decrypts encrypted cookie `name` (with `name` as AAD) from a zero-copy `http.RequestView`.
++ fn get_encrypted_cookie_view(req: &RequestView, name: local &[u8], key: local &[u8]) String !CookieError
+// Reads and verifies signed cookie `name` from `req` (with optional `aad`).
++ fn get_signed_cookie(req: Request, name: String, secret: local &[u8], aad: local &[u8] ("")) String !CookieError
+// Reads and verifies signed cookie `name` from a zero-copy `http.RequestView` (with optional `aad`).
++ fn get_signed_cookie_view(req: &RequestView, name: local &[u8], secret: local &[u8], aad: local &[u8] ("")) String !CookieError
+// Escapes HTML special characters (`&`, `"`, `'`, `<`, `>`) for safe embedding in HTML text and quoted attribute values.
++ fn html_escape(text: local &[u8]) String
+// Writes `text` with HTML special characters (`&`, `"`, `'`, `<`, `>`) escaped to `out`, returning the number of bytes written.
++ fn html_escape_into(text: local &[u8], out: Writer) uint !io:IoError
+// Returns whether `target` is a safe relative same-origin redirect path.
++ fn is_safe_redirect(target: local &[u8]) bool
+// Creates a structured access logging middleware recording method, path, status, latency, client IP, request ID, and response size.
++ fn logger_middleware(options: ?LoggerOptions (null)) atomic fn(Request, atomic fn(Request)(Response))(Response)
+// Creates a middleware that sets `Cache-Control: no-store` on responses (unless overridden by a route), preventing browsers and shared proxies from caching authenticated or sensitive data.
++ fn no_store_middleware() atomic fn(Request, atomic fn(Request)(Response))(Response)
+// Parses an HTTP `Authorization: Basic <base64>` header value into `BasicCredentials`, returning `null` if the header is missing, uses another scheme, or is malformed.
++ fn parse_basic_auth(header: local &[u8]) ?BasicCredentials
 // Parses a `Cookie` request header string into a `Map[String]` of cookie names to values.
-+ fn parse_cookies(header: String) Map[String]
++ fn parse_cookies(header: String, max_cookies: uint (DEFAULT_MAX_COOKIES)) Map[String]
+// Zero-copy `DirectMiddleware` rate limiter backed by `limiter` (`RateLimiter` or any `RateLimitStore`) for use with `http.DirectHandler`.
++ fn rate_limit_direct_middleware(limiter: $L, options: ?RateLimitOptions (null)) atomic fn(&RequestView, ResponseWriter, atomic fn(&RequestView, ResponseWriter)())()
 // Creates a thread-safe in-memory rate limiter middleware.
 + fn rate_limit_middleware(options: ?RateLimitOptions (null)) atomic fn(Request, atomic fn(Request)(Response))(Response)
+// Creates a rate-limiting middleware backed by an existing `RateLimiter` or custom `RateLimitStore` (for example shared across routes or backed by Redis).
++ fn rate_limit_middleware_with(limiter: $L, options: ?RateLimitOptions (null)) atomic fn(Request, atomic fn(Request)(Response))(Response)
+// Returns the request ID attached to `req` by `request_id_middleware`, or `null` when absent.
++ fn request_id(req: Request) ?String
+// Creates a middleware that assigns a unique request ID to each request (propagating a safe incoming header when `trust_incoming` is true), exposes it via `request_id(req)`, and echoes it on the response header.
++ fn request_id_middleware(options: ?RequestIdOptions (null)) atomic fn(Request, atomic fn(Request)(Response))(Response)
+// Generates a fresh CSRF token for `req` and schedules `csrf_middleware` to set the updated signed CSRF cookie on the response.
++ fn rotate_csrf_token(req: Request) ?String
 // Creates a middleware that sets standard HTTP security headers on every response.
 + fn security_headers_middleware(options: ?SecurityHeaders (null)) atomic fn(Request, atomic fn(Request)(Response))(Response)
 // Returns the active `Session` attached to `req` by `session_middleware`, or `null` if `session_middleware` is not active for this request.
@@ -53,17 +145,117 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 + fn session_middleware(store: $S, options: ?SessionOptions (null)) atomic fn(Request, atomic fn(Request)(Response))(Response)
 // Attaches a `Set-Cookie` header to `res`.
 + fn set_cookie(res: Response, name: String, value: String, options: ?CookieOptions (null)) void
+// Appends a `Set-Cookie` header to `headers` (useful with `http.DirectHandler`).
++ fn set_cookie_header(headers: Headers, name: String, value: String, options: ?CookieOptions (null)) void
 // Encrypts `value` with `key` (binding `name` as AAD) and attaches it to `res`.
-+ fn set_encrypted_cookie(res: Response, name: String, value: String, key: String, options: ?CookieOptions (null)) void !CookieError
-// Signs `value` with `secret` and attaches it as cookie `name` on `res`.
-+ fn set_signed_cookie(res: Response, name: String, value: String, secret: String, options: ?CookieOptions (null)) void !CookieError
++ fn set_encrypted_cookie(res: Response, name: String, value: local &[u8], key: local &[u8], options: ?CookieOptions (null)) void !CookieError
+// Signs `value` with `secret` (and optional `aad`) and attaches it as cookie `name` on `res`.
++ fn set_signed_cookie(res: Response, name: String, value: local &[u8], secret: local &[u8], options: ?CookieOptions (null), aad: local &[u8] ("")) void !CookieError
 // Signs `value` with HMAC-SHA256 using `secret`, returning a cookie-safe base64url token of the form `<payload>.<signature>`.
-+ fn sign_cookie(value: String, secret: String) String !CookieError
++ fn sign_cookie(value: local &[u8], secret: local &[u8], aad: local &[u8] ("")) String !CookieError
 // Verifies a token produced by `sign_cookie` using constant-time HMAC-SHA256 comparison and returns the original value.
-+ fn verify_cookie(signed: String, secret: String) String !CookieError
++ fn verify_cookie(signed: local &[u8], secret: local &[u8], aad: local &[u8] ("")) String !CookieError
+// Verifies a signed cookie against a list of candidate `secrets` (for zero-downtime key rotation), trying each non-empty secret in order.
++ fn verify_cookie_any(signed: local &[u8], secrets: Array[String], aad: local &[u8] ("")) String !CookieError
 ```
 
 ## Classes for 'main'
+
+```js
+// Structured access log record produced by `logger_middleware`.
++ class AccessLogEntry {
+    // Extracted client IP address.
+    + client_ip: String
+    // Handler duration in milliseconds.
+    + duration_ms: uint
+    // Handler duration in microseconds.
+    + duration_us: uint
+    // HTTP request method (e.g. `"GET"`).
+    + method: String
+    // Request path (without query string).
+    + path: String
+    // Request query string (empty when absent).
+    + query_string: String
+    // Active request ID (empty if `request_id_middleware` is not active).
+    + request_id: String
+    // Response body size in bytes (0 for streamed/file responses without an in-memory body).
+    + response_bytes: uint
+    // HTTP response status code.
+    + status: u16
+}
+```
+
+```js
+// Configuration for `basic_auth_middleware` and `basic_auth_direct_middleware`.
++ class BasicAuthOptions {
+    // Optional custom 401 response builder (`Middleware` only); `WWW-Authenticate` is added automatically.
+    + on_unauthorized: ?atomic fn(Request)(Response)
+    // Authentication realm included in the `WWW-Authenticate` challenge; defaults to `"Restricted"`.
+    + realm: String
+    // Static map of `username => password` pairs verified using constant-time comparison. Ignored when `verify_fn` is set.
+    + users: Map[String]
+    // Optional custom credential verifier `(username, password) -> bool` (recommended when verifying hashed passwords with `crypto.argon2_verify` / `crypto.bcrypt_verify`).
+    + verify_fn: ?atomic fn(String, String)(bool)
+}
+```
+
+```js
+// Decoded credentials from an HTTP `Authorization: Basic ...` header.
++ class BasicCredentials {
+    // Decoded password.
+    + password: String
+    // Decoded username.
+    + username: String
+}
+```
+
+```js
+// Configuration for `bearer_auth_middleware` and `bearer_auth_direct_middleware`.
++ class BearerAuthOptions {
+    // Optional custom 401 response builder (`Middleware` only); `WWW-Authenticate` is added automatically.
+    + on_unauthorized: ?atomic fn(Request)(Response)
+    // Optional realm included in `WWW-Authenticate: Bearer realm="..."`.
+    + realm: String
+    // Token verifier returning `true` when the submitted Bearer token is valid.
+    + verify_fn: atomic fn(String)(bool)
+}
+```
+
+```js
+// Configuration for extracting the client IP address from requests behind reverse proxies.
++ class ClientIpOptions {
+    // Optional single-value header overwritten by your reverse proxy (for example `"CF-Connecting-IP"` or `"X-Real-IP"`). Checked before `X-Forwarded-For` when set and `trust_proxy` is true.
+    + client_ip_header: String
+    // When false (default), ignores proxy headers and always returns `peer_address.ip()`.
+    + trust_proxy: bool
+    // Number of trusted reverse-proxy hops appending to `X-Forwarded-For` from the right; defaults to `1` (the rightmost entry appended by your immediate proxy). Setting `0` disables `X-Forwarded-For` extraction even when `trust_proxy` is true.
+    + trusted_hops: uint
+}
+```
+
+```js
+// Thread-safe reusable AES-256-GCM cookie cipher that derives its 32-byte encryption keys once at construction time, supporting zero-downtime key rotation and buffer-reusing APIs.
++ class CookieCipher {
+    // Decrypts and authenticates `token` using the primary key and then any fallback keys.
+    + fn decrypt(token: local &[u8], aad: local &[u8] ("")) String !CookieError
+    // Decrypts `token` and writes the plaintext into `out`, returning bytes written.
+    + fn decrypt_in(token: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CookieError
+    // Decrypts `token` and writes the plaintext to `out`, returning bytes written.
+    + fn decrypt_into(token: local &[u8], out: Writer, aad: local &[u8] ("")) uint !CookieError
+    // Encrypts and authenticates `value` with the primary key and a fresh 12-byte random nonce.
+    + fn encrypt(value: local &[u8], aad: local &[u8] ("")) String !CookieError
+    // Encrypts `value` and writes the base64url token directly into `out`, returning bytes written.
+    + fn encrypt_in(value: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CookieError
+    // Encrypts `value` and writes the base64url token to `out`, returning bytes written.
+    + fn encrypt_into(value: local &[u8], out: Writer, aad: local &[u8] ("")) uint !CookieError
+    // Returns the exact base64url token size produced by `encrypt_in` for `plaintext_len` bytes.
+    + static fn encrypted_size(plaintext_len: uint) uint
+    // Returns an upper bound on the decrypted plaintext size for a token of `token_len` bytes.
+    + static fn max_decrypted_size(token_len: uint) uint
+    // Creates a `CookieCipher` from `key` and optional `fallbacks` for zero-downtime key rotation.
+    + static fn new(key: local &[u8], fallbacks: ?Array[String] (null)) CookieCipher !CookieError
+}
+```
 
 ```js
 // Thrown when signing, verifying, encrypting, or decrypting a cookie fails.
@@ -84,10 +276,14 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 + class CookieOptions {
     // Optional `Domain` attribute.
     + domain: ?String
+    // Optional absolute expiry timestamp (`Expires`). Browsers prefer `max_age` when both are set.
+    + expires: ?DateTime
     // Marks the cookie `HttpOnly` so page scripts cannot read it; defaults to `true`.
     + http_only: bool
     // Cookie lifetime in seconds (`Max-Age`); `null` creates a browser session cookie.
     + max_age: ?int
+    // Marks the cookie `Partitioned` (CHIPS — Cookies Having Independent Partitioned State). Browsers require `secure: true` and `path: "/"` for partitioned cookies.
+    + partitioned: bool
     // Cookie `Path` attribute; defaults to `"/"`.
     + path: String
     // `SameSite` policy: `"Lax"`, `"Strict"`, or `"None"`; defaults to `"Lax"`.
@@ -99,14 +295,31 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
     + fn clone() CookieOptions
     // Formats a `Set-Cookie` header value for `name` and `value` using these options.
     + fn format(name: String, value: String) String
+    // Writes the formatted `Set-Cookie` header value for `name` and `value` to `out`, returning the bytes written (0 when `name` or `value` is invalid).
+    + fn format_into(name: local &[u8], value: local &[u8], out: Writer) uint !io:IoError
     // Converts these options with `name` and `value` into a `valk.http.Cookie`.
     + fn to_http_cookie(name: String, value: String) Cookie
+    // Validates cookie attributes against browser rules.
+    + fn validate() void !CookieError
 }
 ```
 
 ```js
-// Stateless encrypted cookie `SessionStore` using AES-256-GCM.
+// Zero-copy streaming scanner over a `Cookie` request header.
++ local struct CookieScanner {
+    // Creates a scanner over `header` capped at `max_cookies` entries (`0` means unlimited).
+    + static fn new(header: local &[u8], max_cookies: uint (DEFAULT_MAX_COOKIES)) CookieScanner
+    // Returns the next valid `name=value` cookie pair, or `null` when exhausted or at cap.
+    + fn next() ?CookieView
+}
+```
+
+```js
+// Stateless encrypted cookie `SessionStore` using AES-256-GCM with a pre-derived key cipher.
 + class CookieSessionStore is SessionStore {
+    // Maximum allowed encoded cookie size in bytes (default `MAX_SESSION_COOKIE_BYTES`; `0` = unlimited).
+    ~ max_cookie_bytes: uint
+
     // No-op for stateless cookie sessions; `session_middleware` clears the cookie on destroy.
     + fn delete(id: String) void
     // Encrypts `id`, `data`, and expiry (`ttl_seconds`) into a cookie value.
@@ -114,14 +327,50 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
     // Decrypts `token` and returns its session data map, or `null` if invalid or expired.
     + fn load(id: String) ?Map[String]
     // Creates a stateless encrypted cookie session store using `key`.
-    + static fn new(key: String) CookieSessionStore !CookieError
+    + static fn new(key: String, fallback_keys: ?Array[String] (null), aad: String (SESSION_COOKIE_AAD), max_cookie_bytes: uint (MAX_SESSION_COOKIE_BYTES)) CookieSessionStore !CookieError
     // No-op for stateless cookie sessions; `session_middleware` writes the encrypted cookie.
     + fn save(id: String, data: Map[String], ttl_seconds: uint) void
 }
 ```
 
 ```js
-// Configuration for `cors_middleware`.
+// Thread-safe reusable HMAC-SHA256 cookie signer supporting zero-downtime key rotation and zero-allocation buffer-reusing APIs (`sign_in`, `verify_in`, `sign_into`, `verify_into`).
++ class CookieSigner {
+    // Returns an upper bound on the decoded plaintext size for a signed token of `signed_len` bytes.
+    + static fn max_verified_size(signed_len: uint) uint
+    // Returns true if `signed` is valid under a fallback secret (not the primary secret), indicating the caller should re-sign and re-issue the cookie with the new primary key.
+    + fn needs_rekey(signed: local &[u8], aad: local &[u8] ("")) bool
+    // Creates a `CookieSigner` with `secret` as the primary signing key and optional `fallbacks` accepted during verification for zero-downtime key rotation.
+    + static fn new(secret: local &[u8], fallbacks: ?Array[String] (null)) CookieSigner !CookieError
+    // Signs `value` with the primary secret (and optional `aad`), returning `<payload>.<sig>`.
+    + fn sign(value: local &[u8], aad: local &[u8] ("")) String
+    // Signs `value` directly into `out`, returning the number of bytes written.
+    + fn sign_in(value: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint
+    // Writes the signed cookie token for `value` to `out`, returning the bytes written.
+    + fn sign_into(value: local &[u8], out: Writer, aad: local &[u8] ("")) uint !io:IoError
+    // Returns the exact byte length produced by `sign_in` for a plaintext of `value_len` bytes.
+    + static fn signed_size(value_len: uint) uint
+    // Verifies `signed` against the primary key and then any fallback keys, returning the original value.
+    + fn verify(signed: local &[u8], aad: local &[u8] ("")) String !CookieError
+    // Verifies `signed` and writes the decoded plaintext directly into `out`, returning the bytes written.
+    + fn verify_in(signed: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CookieError
+    // Verifies `signed` and writes the decoded plaintext to `out`, returning the bytes written.
+    + fn verify_into(signed: local &[u8], out: Writer, aad: local &[u8] ("")) uint !CookieError
+}
+```
+
+```js
+// Zero-copy view of one `name=value` pair parsed from a `Cookie` request header.
++ local struct CookieView {
+    // Cookie name slice borrowing from the original header.
+    + name: local &[u8]
+    // Cookie value slice borrowing from the original header (surrounding quotes stripped).
+    + value: local &[u8]
+}
+```
+
+```js
+// Configuration for `cors_middleware`, `apply_cors_headers`, and `cors_preflight_direct_middleware`.
 + class CorsOptions {
     // Whether `Access-Control-Allow-Credentials: true` is sent.
     + allow_credentials: bool
@@ -141,18 +390,48 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 ```
 
 ```js
+// Configuration for `cross_origin_protection_middleware` and `cross_origin_direct_middleware`.
++ class CrossOriginOptions {
+    // When true, allows `Sec-Fetch-Site: same-site` requests (different subdomains of the same registrable domain); defaults to `false` for strict same-origin protection.
+    + allow_same_site: bool
+    // Trusted cross-origin `Origin` values explicitly permitted on unsafe requests (for example `"https://partner.example.com"`).
+    + allowed_origins: Array[String]
+    // Optional predicate returning `true` to exempt a request (`Middleware` only).
+    + exempt_fn: ?atomic fn(Request)(bool)
+    // Exact request paths exempt from cross-origin checks.
+    + exempt_paths: Array[String]
+    // Path prefixes exempt from cross-origin checks.
+    + exempt_prefixes: Array[String]
+    // Optional custom error handler returning the rejection response (`Middleware` only).
+    + on_error: ?atomic fn(Request, String)(Response)
+}
+```
+
+```js
 // Configuration for `csrf_middleware`.
 + class CsrfOptions {
+    // Additional trusted cross-origin `Origin` values allowed when `check_fetch_metadata` is true.
+    + allowed_origins: Array[String]
+    // When true, also validates `Sec-Fetch-Site` / `Origin` headers on unsafe requests to defend against subdomain cookie-tossing in addition to double-submit token checks.
+    + check_fetch_metadata: bool
     // Cookie attributes for the CSRF cookie.
     + cookie: CookieOptions
     // Name of the cookie holding the signed CSRF token; defaults to `"_csrf"`.
     + cookie_name: String
-    // Exact request paths exempt from CSRF verification.
+    // Optional predicate returning `true` to exempt a request from CSRF verification (for example Bearer-authenticated API requests).
+    + exempt_fn: ?atomic fn(Request)(bool)
+    // Exact request paths exempt from CSRF verification (and cookie generation).
     + exempt_paths: Array[String]
+    // Path prefixes exempt from CSRF verification (e.g. `"/webhooks"` matches `"/webhooks"` and `"/webhooks/stripe"`).
+    + exempt_prefixes: Array[String]
+    // Optional previous HMAC secrets accepted when verifying existing CSRF cookies during zero-downtime secret rotation. Cookies verified with a fallback secret are automatically re-signed with the primary `secret`.
+    + fallback_secrets: Array[String]
     // Form field name inspected on unsafe requests; defaults to `"_csrf"`.
     + field_name: String
     // Request header names inspected on unsafe requests, in priority order.
     + header_names: Array[String]
+    // Optional custom error handler invoked on CSRF failure; receives `(req, reason)` and returns the response (defaults to `403 Forbidden` plain text).
+    + on_error: ?atomic fn(Request, String)(Response)
     // HMAC secret used to sign the CSRF cookie.
     + secret: String
     // Number of random bytes used to generate each token; defaults to 32.
@@ -161,8 +440,27 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 ```
 
 ```js
-// Thread-safe in-memory `SessionStore` with automatic expiry cleanup.
+// Configuration for `logger_middleware`.
++ class LoggerOptions {
+    // Optional single-IP proxy header (e.g. `"CF-Connecting-IP"` / `"X-Real-IP"`).
+    + client_ip_header: String
+    // Optional structured log sink; when `null`, prints a formatted line to stdout.
+    + sink: ?atomic fn(AccessLogEntry)()
+    // Optional predicate returning `true` to skip logging for a request (e.g. `/healthz`).
+    + skip_fn: ?atomic fn(Request)(bool)
+    // Whether to extract `client_ip` using reverse-proxy headers; defaults to `false`.
+    + trust_proxy: bool
+    // Number of trusted proxy hops from the right in `X-Forwarded-For`; defaults to `1`.
+    + trusted_hops: uint
+}
+```
+
+```js
+// Thread-safe, bounded in-memory `SessionStore` with automatic expiry cleanup and oldest-entry eviction.
 + class MemorySessionStore is SessionStore {
+    // Maximum number of concurrent sessions held in memory (`0` means unlimited).
+    ~ max_sessions: uint
+
     // Removes all expired sessions and returns how many were removed.
     + fn cleanup() uint
     // Returns the number of currently stored (non-expired) sessions.
@@ -171,26 +469,40 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
     + fn delete(id: String) void
     // Loads session data for `id`, returning `null` if absent or expired.
     + fn load(id: String) ?Map[String]
-    // Creates an empty in-memory session store.
-    + static fn new() MemorySessionStore
+    // Creates an empty in-memory session store capped at `max_sessions` (default `DEFAULT_MAX_SESSIONS`).
+    + static fn new(max_sessions: uint (DEFAULT_MAX_SESSIONS)) MemorySessionStore
     // Saves a copy of `data` under `id` with lifetime `ttl_seconds`.
     + fn save(id: String, data: Map[String], ttl_seconds: uint) void
 }
 ```
 
 ```js
-// Configuration for `rate_limit_middleware`.
+// Configuration for `rate_limit_middleware`, `rate_limit_middleware_with`, and `rate_limit_direct_middleware`.
 + class RateLimitOptions {
+    // Optional proxy-overwritten single-IP header (such as `"CF-Connecting-IP"` or `"X-Real-IP"`) checked before `X-Forwarded-For` when `trust_proxy` is true.
+    + client_ip_header: String
+    // Optional per-request quota cost function (defaults to `1` per request).
+    + cost_fn: ?atomic fn(Request)(uint)
     // Optional custom key extractor; defaults to the client's IP address.
     + key_fn: ?atomic fn(Request)(String)
+    // Maximum number of distinct keys tracked in memory (`0` = unlimited); defaults to `DEFAULT_MAX_RATE_LIMIT_ENTRIES`.
+    + max_entries: uint
     // Maximum number of requests allowed per key in each window; defaults to 100.
     + max_requests: uint
-    // Response body sent when the limit is exceeded; defaults to `"Too Many Requests"`.
+    // Response body sent when the limit is exceeded (ignored when `on_limited` is set); defaults to `"Too Many Requests"`.
     + message: String
-    // HTTP status code sent when the limit is exceeded; defaults to `429`.
+    // Optional custom handler invoked when a request is rate-limited; receives `(req, result)` and returns the response. Rate-limit headers are added automatically if not already set.
+    + on_limited: ?atomic fn(Request, RateLimitResult)(Response)
+    // Optional predicate returning `true` to bypass rate limiting for a request (for example health-check endpoints or internal traffic).
+    + skip_fn: ?atomic fn(Request)(bool)
+    // HTTP status code sent when the limit is exceeded (ignored when `on_limited` is set); defaults to `429`.
     + status_code: u16
-    // When true and no `key_fn` is set, uses the first IP in `X-Forwarded-For` before falling back to `req.peer_address`.
+    // Rate-limiting algorithm (`fixed_window` or `sliding_window`); defaults to `fixed_window`.
+    + strategy: RateLimitStrategy
+    // When true and no `key_fn` is set, extracts the client IP from `client_ip_header` or the `trusted_hops`-th address from the right in `X-Forwarded-For` before falling back to `req.peer_address`.
     + trust_proxy: bool
+    // Number of trusted reverse proxies appending to `X-Forwarded-For` from the right; defaults to `1` (the rightmost entry added by your immediate proxy).
+    + trusted_hops: uint
     // Optional window length in milliseconds (overrides `window_seconds` when set).
     + window_ms: ?uint
     // Window length in seconds; defaults to 60. Ignored when `window_ms` is set.
@@ -199,7 +511,7 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 ```
 
 ```js
-// Outcome of a single `RateLimiter.check` call.
+// Outcome of a single rate-limiter check or peek call.
 + class RateLimitResult {
     // True when the request is within the allowed quota.
     + allowed: bool
@@ -215,30 +527,81 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 ```
 
 ```js
-// Thread-safe in-memory fixed-window rate limiter.
-+ class RateLimiter {
-    // Consumes one unit of quota for `key` and returns the resulting allowance and headers info.
+// Pluggable backend interface for rate limiting (for example Redis or distributed stores).
++ interface RateLimitStore {
+    // Consumes 1 unit of quota for `key`.
     + fn check(key: String) RateLimitResult
-    // Removes expired buckets and returns how many were removed.
-    + fn cleanup() uint
-    // Clears all tracked keys.
-    + fn clear() void
-    // Creates a rate limiter allowing `max_requests` requests per `window_ms` milliseconds.
-    + static fn new(max_requests: uint, window_ms: uint) RateLimiter
-    // Resets the counter for `key`.
+    // Consumes `cost` units of quota for `key`.
+    + fn check_n(key: String, cost: uint) RateLimitResult
+    // Inspects the current quota for `key` without consuming any units.
+    + fn peek(key: String) RateLimitResult
+    // Resets the tracked state for `key`.
     + fn reset(key: String) void
 }
 ```
 
 ```js
-// Configuration for `security_headers_middleware`.
+// Thread-safe, sharded, bounded in-memory rate limiter supporting fixed-window and sliding-window counter strategies.
++ class RateLimiter is RateLimitStore {
+    // Maximum entries configured for this limiter (`0` = unlimited).
+    ~ max_entries: uint
+
+    // Consumes one unit of quota for `key` and returns the resulting allowance and header info.
+    + fn check(key: String) RateLimitResult
+    // Consumes `cost` units of quota for `key` and returns the resulting allowance and header info.
+    + fn check_n(key: String, cost: uint) RateLimitResult
+    // Zero-copy-key variant of `check_n` accepting a borrowed byte slice `local &[u8]`.
+    + fn check_n_view(key: local &[u8], cost: uint) RateLimitResult
+    // Zero-copy-key variant of `check` accepting a borrowed byte slice `local &[u8]`.
+    + fn check_view(key: local &[u8]) RateLimitResult
+    // Removes expired buckets across all shards and returns how many were removed.
+    + fn cleanup() uint
+    // Clears all tracked keys across all shards.
+    + fn clear() void
+    // Returns the number of currently tracked (non-expired) keys across all shards.
+    + fn count() uint
+    // Creates a rate limiter allowing `max_requests` requests per `window_ms` milliseconds.
+    + static fn new(max_requests: uint, window_ms: uint, max_entries: uint (DEFAULT_MAX_RATE_LIMIT_ENTRIES), strategy: RateLimitStrategy (RateLimitStrategy.fixed_window)) RateLimiter
+    // Inspects the current quota for `key` without consuming any units.
+    + fn peek(key: String) RateLimitResult
+    // Zero-copy-key variant of `peek` accepting a borrowed byte slice `local &[u8]`.
+    + fn peek_view(key: local &[u8]) RateLimitResult
+    // Resets the counter for `key`.
+    + fn reset(key: String) void
+    // Zero-copy-key variant of `reset`.
+    + fn reset_view(key: local &[u8]) void
+}
+```
+
+```js
+// Configuration for `request_id_middleware`.
++ class RequestIdOptions {
+    // Optional custom ID generator; defaults to 16 cryptographically random bytes encoded as base64url.
+    + generator: ?atomic fn()(String)
+    // Header name used to read and emit the request ID; defaults to `"X-Request-Id"`.
+    + header_name: String
+    // Maximum accepted length of an incoming request ID; defaults to 128 bytes.
+    + max_length: uint
+    // When true (default), reuses a valid incoming request ID header instead of generating a new one.
+    + trust_incoming: bool
+}
+```
+
+```js
+// Configuration for `security_headers_middleware` and `apply_security_headers`.
 + class SecurityHeaders {
     // Optional `Content-Security-Policy` header value; omitted when empty.
     + content_security_policy: String
+    // Optional `Content-Security-Policy-Report-Only` header value; omitted when empty.
+    + content_security_policy_report_only: String
     // `X-Content-Type-Options` header value; defaults to `"nosniff"`.
     + content_type_options: String
+    // Optional `Cross-Origin-Embedder-Policy` header value (e.g. `"require-corp"`); omitted when empty.
+    + cross_origin_embedder_policy: String
     // Optional `Cross-Origin-Opener-Policy` header value; omitted when empty.
     + cross_origin_opener_policy: String
+    // Optional `Cross-Origin-Resource-Policy` header value (e.g. `"same-origin"`); omitted when empty.
+    + cross_origin_resource_policy: String
     // `X-Frame-Options` header value; defaults to `"DENY"`.
     + frame_options: String
     // Optional `Permissions-Policy` header value; omitted when empty.
@@ -253,19 +616,17 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
 ```js
 // A per-request web session with key-value storage and one-time flash messages.
 + class Session {
-    // Underlying key-value store.
-    + data: Map[String]
     // True when `destroy` has been called; the middleware deletes the session and clears its cookie.
     + destroyed: bool
     // True when the session has been modified and must be saved.
     + dirty: bool
-    // The session identifier.
-    + id: String
     // True when no existing session was loaded for this request.
     + is_new: bool
 
     // Removes all keys and flash messages from the session and marks it dirty.
     + fn clear() void
+    // Underlying key-value store (allocated lazily on first access).
+    + get data: Map[String]
     // Marks the session for deletion and clears its data.
     + fn destroy() void
     // Stores a one-time flash message under `key`.
@@ -274,18 +635,38 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
     + fn flashes() Map[String]
     // Returns the value stored under `key`, or `null` when absent.
     + fn get(key: String) ?String
+    // Returns the `bool` stored under `key` (`"true"`/`"1"` or `"false"`/`"0"`), or `null`.
+    + fn get_bool(key: String) ?bool
     // Reads and immediately removes the flash message stored under `key`.
     + fn get_flash(key: String) ?String
+    // Returns the `int` stored under `key`, or `null` when absent or not a valid integer.
+    + fn get_int(key: String) ?int
+    // Decodes a JSON-serialized value of type `T` stored under `key`, or `null` when absent or invalid.
+    + fn get_json[T](key: String) ?T
     // Returns whether `key` exists in the session.
     + fn has(key: String) bool
-    // Creates a new empty session with a random cryptographically secure ID.
+    // The session identifier (generated lazily on first access for new sessions).
+    + get id: String
+    // Creates a new empty session. When `id` is `null`, a cryptographically secure random ID is generated lazily when `id` is first read or the session is saved.
     + static fn new(id: ?String (null)) Session
+    // Reads the flash message stored under `key` without removing it or marking the session dirty.
+    + fn peek_flash(key: String) ?String
     // Assigns a fresh random session ID while preserving session data.
     + fn regenerate_id() String
     // Removes `key` from the session and marks it dirty if the key existed.
     + fn remove(key: String) void
     // Stores `value` under `key` and marks the session dirty.
     + fn set(key: String, value: String) void
+    // Replaces the underlying key-value map.
+    + set data(value: Map[String])
+    // Replaces the session identifier directly.
+    + set id(value: String)
+    // Stores boolean `value` under `key` and marks the session dirty.
+    + fn set_bool(key: String, value: bool) void
+    // Stores integer `value` under `key` and marks the session dirty.
+    + fn set_int(key: String, value: int) void
+    // JSON-encodes `value` under `key` and marks the session dirty.
+    + fn set_json[T](key: String, value: T) void
 }
 ```
 
@@ -296,6 +677,12 @@ type Middleware (atomic fn(Request, atomic fn(Request)(Response))(Response))
     + cookie: CookieOptions
     // Cookie name used to carry the session ID or encrypted session payload; defaults to `"valk_session"`.
     + cookie_name: String
+    // Optional previous HMAC secrets accepted when verifying signed session ID cookies during zero-downtime secret rotation. Cookies verified with a fallback secret are re-signed with `secret`.
+    + fallback_secrets: Array[String]
+    // Optional absolute maximum session lifetime in seconds (enforced even with `rolling: true`); `0` disables the absolute cap.
+    + max_lifetime_seconds: uint
+    // Optional callback invoked when persisting, encoding, or signing a session cookie fails.
+    + on_error: ?atomic fn(String)()
     // When true, refreshes session expiry and cookie on every request.
     + rolling: bool
     // When true, saves and sets a cookie even for untouched new sessions.

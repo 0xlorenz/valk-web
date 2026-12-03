@@ -1,4 +1,5 @@
 use web
+use valk.core
 use valk.http
 use valk.time
 
@@ -160,6 +161,230 @@ test "Middleware chain + Router integration: full web stack" {
     assert(r2.status == 200 && r2.body == "valk:ping")
 
     client.close()
+    server.shutdown()
+    await running !!
+}
+
+
+test "RateLimiter: sliding_window, check_n, peek, views, max_entries eviction, max_requests=0, clear, overflow safety" {
+    // max_requests: 0 blocks everything safely
+    let zero = web.RateLimiter.new(0, 1000)
+    let zr = zero.check("k")
+    assert(!zr.allowed && zr.limit == 0 && zr.remaining == 0 && zr.retry_after_seconds >= 1)
+    assert(!zero.check_view("k").allowed)
+
+    // check_n, peek, peek_view, check_view, reset_view, count, clear
+    let lim = web.RateLimiter.new(10, 5000)
+    let p0 = lim.peek("u1")
+    assert(p0.allowed && p0.remaining == 10)
+    assert(lim.count() == 0)
+
+    let c1 = lim.check_n("u1", 4)
+    assert(c1.allowed && c1.remaining == 6)
+    let c2 = lim.check_n_view("u1", 5)
+    assert(c2.allowed && c2.remaining == 1)
+    let p1 = lim.peek_view("u1")
+    assert(p1.allowed && p1.remaining == 1)
+    // Cost exceeding remaining is denied without consuming remaining quota
+    let c3 = lim.check_n("u1", 3)
+    assert(!c3.allowed && c3.remaining == 1)
+    // Huge cost uint.$max does not overflow
+    let c_huge = lim.check_n("u1", uint.$max)
+    assert(!c_huge.allowed)
+    assert(lim.count() == 1)
+    lim.reset_view("u1")
+    assert(lim.count() == 0)
+
+    lim.check("a")
+    lim.check("b")
+    assert(lim.count() == 2)
+    lim.clear()
+    assert(lim.count() == 0)
+
+    // Bounded max_entries evicts oldest when full
+    let bounded = web.RateLimiter.new(5, 60000, 3)
+    bounded.check("k1")
+    bounded.check("k2")
+    bounded.check("k3")
+    assert(bounded.count() == 3)
+    bounded.check("k4")
+    assert(bounded.count() == 3)
+    // k1 was evicted so its quota is fresh (remaining == 4 on next check)
+    let after_evict = bounded.check("k1")
+    assert(after_evict.allowed && after_evict.remaining == 4)
+
+    // Overflow boundary on huge window_ms does not wrap
+    let huge_win = web.RateLimiter.new(2, uint.$max)
+    assert(huge_win.check("x").allowed)
+    assert(huge_win.check("x").allowed)
+    assert(!huge_win.check("x").allowed)
+
+    // Sliding-window counter smooths boundary bursts
+    let slide = web.RateLimiter.new(4, 150, web.DEFAULT_MAX_RATE_LIMIT_ENTRIES, web.RateLimitStrategy.sliding_window)
+    assert(slide.check("s1").allowed)
+    assert(slide.check("s1").allowed)
+    assert(slide.check("s1").allowed)
+    assert(slide.check("s1").allowed)
+    assert(!slide.check("s1").allowed)
+    // Just after crossing boundary (~165ms), prev_count=4 has weight ~0.9 -> ~3.6 weighted -> blocks full 4-request burst
+    time.sleep_ms(165)
+    let boundary_allowed: uint = 0
+    let j: uint = 0
+    while j < 4 {
+        if slide.check("s1").allowed : boundary_allowed++
+        j++
+    }
+    assert(boundary_allowed < 4)
+    // After 2 full windows, quota is completely restored
+    time.sleep_ms(320)
+    assert(slide.peek("s1").remaining == 4)
+}
+
+test "RateLimit HTTP: safe XFF trusted_hops anti-spoofing, client_ip_header, rate_limit_middleware_with, skip_fn, cost_fn, on_limited" {
+    let port: u16 = 19836
+    let shared = web.RateLimiter.new(2, 60000)
+
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let ip = web.client_ip(req, web.ClientIpOptions { trust_proxy: true, trusted_hops: 1 })
+        return http.Response.text("ip=" + ip)
+    })
+    server.add_middleware(web.rate_limit_middleware_with(shared, web.RateLimitOptions {
+        trust_proxy: true
+        trusted_hops: 1
+        skip_fn: fn(req: http.Request) bool {
+            return req.path == "/health"
+        }
+        cost_fn: fn(req: http.Request) uint {
+            return req.path == "/heavy" ? 2 : 1
+        }
+        on_limited: fn(req: http.Request, result: web.RateLimitResult) http.Response {
+            let _ = req
+            return http.Response.json("{\"limited\":true,\"retry\":" + result.retry_after_seconds + "}", 429)
+        }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+
+    // Attacker spoofs different leftmost XFF values, but real proxy appended 203.0.113.50 on the right!
+    let spoof1 = http.Options { headers: http.Headers { "X-Forwarded-For" => "1.1.1.1, 203.0.113.50" } }
+    let spoof2 = http.Options { headers: http.Headers { "X-Forwarded-For" => "2.2.2.2, 203.0.113.50" } }
+    let spoof3 = http.Options { headers: http.Headers { "X-Forwarded-For" => "3.3.3.3, 203.0.113.50" } }
+
+    let r1 = http.get(base + "/", spoof1) !!
+    assert(r1.status == 200 && r1.body == "ip=203.0.113.50")
+    let r2 = http.get(base + "/", spoof2) !!
+    assert(r2.status == 200 && r2.body == "ip=203.0.113.50")
+    // 3rd request from same rightmost IP is BLOCKED even with a forged leftmost IP, with JSON on_limited!
+    let r3 = http.get(base + "/", spoof3) !!
+    assert(r3.status == 429 && r3.body.starts_with("{\"limited\":true"))
+    assert(r3.headers.has("retry-after") && r3.headers.has("x-ratelimit-limit"))
+
+    // skip_fn bypasses rate limit on /health
+    let rh = http.get(base + "/health", spoof3) !!
+    assert(rh.status == 200)
+
+    // cost_fn consumes 2 units on /heavy for a different client
+    let heavy_ip = http.Options { headers: http.Headers { "X-Forwarded-For" => "198.51.100.9" } }
+    let r_heavy = http.get(base + "/heavy", heavy_ip) !!
+    assert(r_heavy.status == 200 && (r_heavy.headers.get("x-ratelimit-remaining") !? "") == "0")
+    assert((http.get(base + "/", heavy_ip) !!).status == 429)
+
+    // Shared limiter can be inspected and reset externally
+    assert(shared.count() == 2)
+    shared.reset("203.0.113.50")
+    assert((http.get(base + "/", spoof1) !!).status == 200)
+
+    server.shutdown()
+    await running !!
+
+    // Test trusted_hops: 2 and client_ip_header
+    let port2: u16 = 19837
+    let s2 = http.Server.new("127.0.0.1", port2, fn(req: http.Request) http.Response {
+        let ip_hops = web.client_ip(req, web.ClientIpOptions { trust_proxy: true, trusted_hops: 2 })
+        let ip_hdr = web.client_ip(req, web.ClientIpOptions { trust_proxy: true, client_ip_header: "CF-Connecting-IP" })
+        return http.Response.text(ip_hops + "|" + ip_hdr)
+    })
+    let run2 = co s2.start(1)
+    wait_for_port(port2)
+
+    let rc = http.get("http://127.0.0.1:" + port2 + "/", http.Options {
+        headers: http.Headers {
+            "X-Forwarded-For" => "9.9.9.9, 198.51.100.77, 10.0.0.2"
+            "CF-Connecting-IP" => "203.0.113.99"
+        }
+    }) !!
+    assert(rc.body == "198.51.100.77|203.0.113.99")
+
+    s2.shutdown()
+    await run2 !!
+}
+
+
+class CustomRateLimitState {
+    counts: HashMap[String, uint] (.new())
+}
+
+class CustomRateLimitStore $atomic is web.RateLimitStore {
+    - state: core.Lock[CustomRateLimitState]
+    - limit: uint
+
+    static fn new(limit: uint) SELF {
+        return SELF {
+            state: core.Lock[CustomRateLimitState].new(CustomRateLimitState {}) !!
+            limit: limit
+        }
+    }
+
+    + fn check(key: String) web.RateLimitResult @threadsafe {
+        return this.check_n(key, 1)
+    }
+
+    + fn check_n(key: String, cost: uint) web.RateLimitResult @threadsafe {
+        let lim = this.limit
+        lock this.state as s {
+            let cur = s.counts.get(key) !? 0
+            if cur + cost <= lim {
+                s.counts.set(key, cur + cost)
+                return web.RateLimitResult { allowed: true, limit: lim, remaining: lim - (cur + cost), retry_after_seconds: 0, reset_unix_seconds: 0 }
+            }
+            return web.RateLimitResult { allowed: false, limit: lim, remaining: 0, retry_after_seconds: 5, reset_unix_seconds: 0 }
+        }
+    }
+
+    + fn peek(key: String) web.RateLimitResult @threadsafe {
+        let lim = this.limit
+        lock this.state as s {
+            let cur = s.counts.get(key) !? 0
+            let rem = lim >= cur ? lim - cur : 0
+            return web.RateLimitResult { allowed: rem > 0, limit: lim, remaining: rem, retry_after_seconds: rem > 0 ? 0 : 5, reset_unix_seconds: 0 }
+        }
+    }
+
+    + fn reset(key: String) @threadsafe {
+        lock this.state as s : s.counts.remove(key)
+    }
+}
+
+test "RateLimit HTTP: custom pluggable RateLimitStore implementation" {
+    let port: u16 = 19843
+    let store = CustomRateLimitStore.new(2)
+
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let _ = req
+        return http.Response.text("ok")
+    })
+    server.add_middleware(web.rate_limit_middleware_with(store))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    assert((http.get(base + "/") !!).status == 200)
+    assert((http.get(base + "/") !!).status == 200)
+    let r3 = http.get(base + "/") !!
+    assert(r3.status == 429 && (r3.headers.get("retry-after") !? "") == "5")
+
     server.shutdown()
     await running !!
 }

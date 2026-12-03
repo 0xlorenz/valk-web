@@ -208,3 +208,167 @@ test "Cookies HTTP: signed and encrypted cookies with tamper rejection" {
     server.shutdown()
     await running !!
 }
+
+
+test "Cookies: signed AAD binding, strict base64url padding, and key rotation" {
+    let secret1 = "signing-secret-v1"
+    let secret2 = "signing-secret-v2"
+
+    // Signed cookie with AAD prevents cookie-swap attacks
+    let tok_a = web.sign_cookie("user=alice", secret1, "cookie_a") !!
+    assert(web.verify_cookie(tok_a, secret1, "cookie_a") !! == "user=alice")
+    let wrong_aad = false
+    web.verify_cookie(tok_a, secret1, "cookie_b") ! {
+        if E is .signature : wrong_aad = true
+    }
+    assert(wrong_aad)
+    let empty_aad_err = false
+    web.verify_cookie(tok_a, secret1) ! {
+        if E is .signature : empty_aad_err = true
+    }
+    assert(empty_aad_err)
+
+    // Strict canonical base64url padding rejection
+    let bad_tokens = Array[String]{ "AAAA=.AAAA", "AA=.AAAA", "A===.AAAA", "====.AAAA", "A=AA.AAAA", "a+b/.AAAA" }
+    each bad_tokens as bad {
+        let failed = false
+        web.verify_cookie(bad, secret1) ! {
+            failed = true
+        }
+        assert(failed)
+    }
+    let bad_enc = Array[String]{ "AAAA=", "AA=", "A===", "====", "AB", "not+url/safe" }
+    each bad_enc as bad {
+        let failed = false
+        web.decrypt_cookie(bad, secret1) ! {
+            if E is .invalid : failed = true
+        }
+        assert(failed)
+    }
+
+    // verify_cookie_any & decrypt_cookie_any
+    let old_signed = web.sign_cookie("legacy-val", secret1) !!
+    let new_signed = web.sign_cookie("fresh-val", secret2) !!
+    let keys = Array[String]{ secret2, secret1 }
+    assert(web.verify_cookie_any(old_signed, keys) !! == "legacy-val")
+    assert(web.verify_cookie_any(new_signed, keys) !! == "fresh-val")
+
+    let old_enc = web.encrypt_cookie("old-secret", secret1, "ctx") !!
+    let new_enc = web.encrypt_cookie("new-secret", secret2, "ctx") !!
+    assert(web.decrypt_cookie_any(old_enc, keys, "ctx") !! == "old-secret")
+    assert(web.decrypt_cookie_any(new_enc, keys, "ctx") !! == "new-secret")
+}
+
+test "Cookies: CookieSigner and CookieCipher high-perf in/into APIs and rotation" {
+    let signer_old = web.CookieSigner.new("rot-key-1") !!
+    let signer_new = web.CookieSigner.new("rot-key-2", .{ "rot-key-1" }) !!
+
+    let old_tok = signer_old.sign("hello-world", "purpose")
+    assert(signer_new.verify(old_tok, "purpose") !! == "hello-world")
+    assert(signer_new.needs_rekey(old_tok, "purpose"))
+
+    let new_tok = signer_new.sign("hello-world", "purpose")
+    assert(signer_new.verify(new_tok, "purpose") !! == "hello-world")
+    assert(!signer_new.needs_rekey(new_tok, "purpose"))
+
+    // sign_in / verify_in (zero-allocation buffer reuse)
+    let tok_buf: [u8 x 256] = { 0... }
+    let tok_len = signer_new.sign_in("payload-in-buf", &tok_buf, "aad1")
+    assert(tok_len == web.CookieSigner.signed_size(14))
+    let plain_buf: [u8 x 128] = { 0... }
+    let plain_len = signer_new.verify_in(&tok_buf[0 .. tok_len], &plain_buf, "aad1") !!
+    assert((&plain_buf[0 .. plain_len]).to_string() == "payload-in-buf")
+
+    // Large payload (> 256 bytes) exercises heap path in sign_into / verify_into
+    let big = ByteBuffer.new(400)
+    let i: uint = 0
+    while i < 320 {
+        big.write_byte('x')
+        i++
+    }
+    let big_str = big.into_string()
+    let signed_stream = ByteBuffer.new()
+    let written = signer_new.sign_into(big_str, signed_stream) !!
+    assert(written == web.CookieSigner.signed_size(320))
+    let verified_stream = ByteBuffer.new()
+    let vlen = signer_new.verify_into(signed_stream, verified_stream) !!
+    assert(vlen == 320 && verified_stream.into_string() == big_str)
+
+    // CookieCipher pre-derived key rotation + in/into APIs
+    let cipher_old = web.CookieCipher.new("enc-key-1") !!
+    let cipher_new = web.CookieCipher.new("enc-key-2", .{ "enc-key-1" }) !!
+    let sealed_old = cipher_old.encrypt("secret-data", "c1") !!
+    assert(cipher_new.decrypt(sealed_old, "c1") !! == "secret-data")
+
+    let enc_buf: [u8 x 256] = { 0... }
+    let enc_len = cipher_new.encrypt_in("fast-secret", &enc_buf, "c2") !!
+    assert(enc_len == web.CookieCipher.encrypted_size(11))
+    let dec_buf: [u8 x 128] = { 0... }
+    let dec_len = cipher_new.decrypt_in(&enc_buf[0 .. enc_len], &dec_buf, "c2") !!
+    assert((&dec_buf[0 .. dec_len]).to_string() == "fast-secret")
+
+    let enc_writer = ByteBuffer.new()
+    let ew = cipher_new.encrypt_into("streamed-secret", enc_writer, "c3") !!
+    assert(ew > 0)
+    let dec_writer = ByteBuffer.new()
+    let dw = cipher_new.decrypt_into(enc_writer, dec_writer, "c3") !!
+    assert(dw == 15 && dec_writer.into_string() == "streamed-secret")
+}
+
+test "Cookies: zero-copy find_cookie_view, CookieScanner, each_cookie, max_cookies cap, and CookieOptions" {
+    let hdr = "a=1; b=\"two;three\"; c=val=eq; d=4; e=5"
+    let found_c = web.find_cookie_view(hdr, "c") ?! panic("expected c")
+    assert(found_c.to_string() == "val=eq")
+    assert(!isset(web.find_cookie_view(hdr, "missing")))
+
+    // Scanner + max_cookies DoS cap
+    let scanner = web.CookieScanner.new("k1=v1; k2=v2; k3=v3; k4=v4", 2)
+    let p1 = scanner.next() ?! panic("expected p1")
+    let p2 = scanner.next() ?! panic("expected p2")
+    assert(p1.name.to_string() == "k1" && p1.value.to_string() == "v1")
+    assert(p2.name.to_string() == "k2" && p2.value.to_string() == "v2")
+    assert(!isset(scanner.next()))
+
+    let limited = web.parse_cookies("k1=1; k2=2; k3=3; k4=4; k5=5", 3)
+    assert(limited.length == 3 && limited.has("k1") && limited.has("k3") && !limited.has("k4"))
+
+    // each_cookie with early stop
+    let visited = Array[String].new()
+    web.each_cookie("x=1; y=2; z=3", fn(name: local &[u8], val: local &[u8]) bool {
+        let _ = val
+        visited.append(name.to_string())
+        return !name.equals("y")
+    })
+    assert(visited.length == 2)
+
+    // CookieOptions: Partitioned, Expires, format_set_cookie_into, validate, invalid name/value
+    let opts = web.CookieOptions {
+        path: "/"
+        secure: true
+        same_site: "None"
+        partitioned: true
+        max_age: 60
+    }
+    opts.validate() !!
+    let out = ByteBuffer.new()
+    let n = web.format_set_cookie_into("chip", "v1", out, opts) !!
+    let formatted = out.into_string()
+    assert(n == formatted.bytes)
+    assert(formatted.contains("SameSite=None"))
+    assert(formatted.contains("; Partitioned"))
+
+    // Invalid CookieOptions caught by validate()
+    let bad_samesite = false
+    (web.CookieOptions { same_site: "Bogus" }).validate() ! { bad_samesite = true }
+    assert(bad_samesite)
+    let bad_none = false
+    (web.CookieOptions { same_site: "None", secure: false }).validate() ! { bad_none = true }
+    assert(bad_none)
+    let bad_part = false
+    (web.CookieOptions { partitioned: true, path: "/sub" }).validate() ! { bad_part = true }
+    assert(bad_part)
+
+    // Invalid cookie names/values return empty string
+    assert(web.format_set_cookie("bad;name", "v") == "")
+    assert(web.format_set_cookie("ok", "bad\r\nval") == "")
+}

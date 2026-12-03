@@ -1,0 +1,384 @@
+use valk.crypto
+use valk.http
+use valk.time
+
+value REQUEST_ID_BYTES (16)
+
+// Thread-local maps of in-flight request pointer -> request ID / authenticated username
+global active_request_ids: HashMap[uint, String] (.new())
+global active_basic_users: HashMap[uint, String] (.new())
+
+/// Configuration for `request_id_middleware`.
++ class RequestIdOptions {
+    /// Header name used to read and emit the request ID; defaults to `"X-Request-Id"`.
+    + header_name: String ("X-Request-Id")
+    /// When true (default), reuses a valid incoming request ID header instead of generating a new one.
+    + trust_incoming: bool (true)
+    /// Maximum accepted length of an incoming request ID; defaults to 128 bytes.
+    + max_length: uint (128)
+    /// Optional custom ID generator; defaults to 16 cryptographically random bytes encoded as base64url.
+    + generator: ?atomic fn()(String) (null)
+}
+
+/// Returns the request ID attached to `req` by `request_id_middleware`, or `null` when absent.
++ fn request_id(req: http.Request) ?String {
+    return active_request_ids.get(request_key(req)) !? null
+}
+
+/// Creates a middleware that assigns a unique request ID to each request (propagating a safe
+/// incoming header when `trust_incoming` is true), exposes it via `request_id(req)`, and
+/// echoes it on the response header.
++ fn request_id_middleware(options: ?RequestIdOptions (null)) Middleware {
+    let opts = options ?? RequestIdOptions {}
+    let header_name = opts.header_name.bytes > 0 ? opts.header_name : "X-Request-Id"
+    let trust_incoming = opts.trust_incoming
+    let max_len = opts.max_length > 0 ? opts.max_length : 128
+    let generator = opts.generator
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let rid = ""
+        if trust_incoming {
+            let incoming = req.header(header_name) !? ""
+            if is_valid_request_id(incoming, max_len) {
+                rid = incoming
+            }
+        }
+        if rid.bytes == 0 {
+            rid = isset(generator) ? generator() : random_token(REQUEST_ID_BYTES)
+        }
+
+        let rkey = request_key(req)
+        let prev = active_request_ids.get(rkey) !? null
+        active_request_ids.set(rkey, rid)
+        defer {
+            if isset(prev) : active_request_ids.set(rkey, prev)
+            else : active_request_ids.remove(rkey)
+        }
+
+        let res = next(req)
+        if !res.headers.has(header_name) {
+            res.headers.append(header_name, rid)
+        }
+        return res
+    }
+}
+
+fn is_valid_request_id(value: local &[u8], max_len: uint) bool {
+    if value.length == 0 || value.length > max_len : return false
+    let i: uint = 0
+    while i < value.length {
+        let ch = value[i++]
+        // Allow visible ASCII excluding whitespace, quotes, and delimiters that could break logs/headers
+        if ch <= 0x20 || ch >= 0x7f : return false
+        if ch == '"' || ch == '\'' || ch == '\\' || ch == ',' || ch == ';' : return false
+    }
+    return true
+}
+
+/// Structured access log record produced by `logger_middleware`.
++ class AccessLogEntry {
+    /// HTTP request method (e.g. `"GET"`).
+    + method: String
+    /// Request path (without query string).
+    + path: String
+    /// Request query string (empty when absent).
+    + query_string: String
+    /// HTTP response status code.
+    + status: u16
+    /// Handler duration in milliseconds.
+    + duration_ms: uint
+    /// Handler duration in microseconds.
+    + duration_us: uint
+    /// Extracted client IP address.
+    + client_ip: String
+    /// Active request ID (empty if `request_id_middleware` is not active).
+    + request_id: String
+    /// Response body size in bytes (0 for streamed/file responses without an in-memory body).
+    + response_bytes: uint
+}
+
+/// Configuration for `logger_middleware`.
++ class LoggerOptions {
+    /// Optional structured log sink; when `null`, prints a formatted line to stdout.
+    + sink: ?atomic fn(AccessLogEntry)() (null)
+    /// Optional predicate returning `true` to skip logging for a request (e.g. `/healthz`).
+    + skip_fn: ?atomic fn(http.Request)(bool) (null)
+    /// Whether to extract `client_ip` using reverse-proxy headers; defaults to `false`.
+    + trust_proxy: bool (false)
+    /// Number of trusted proxy hops from the right in `X-Forwarded-For`; defaults to `1`.
+    + trusted_hops: uint (1)
+    /// Optional single-IP proxy header (e.g. `"CF-Connecting-IP"` / `"X-Real-IP"`).
+    + client_ip_header: String ("")
+}
+
+/// Creates a structured access logging middleware recording method, path, status, latency,
+/// client IP, request ID, and response size.
++ fn logger_middleware(options: ?LoggerOptions (null)) Middleware {
+    let opts = options ?? LoggerOptions {}
+    let sink = opts.sink
+    let skip_fn = opts.skip_fn
+    let trust_proxy = opts.trust_proxy
+    let trusted_hops = opts.trusted_hops
+    let client_ip_header = opts.client_ip_header
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        if isset(skip_fn) && skip_fn(req) : return next(req)
+        let start_us = time.mono_us()
+        let res = next(req)
+        let end_us = time.mono_us()
+        let dur_us = end_us >= start_us ? end_us - start_us : 0
+        let ip = trust_proxy
+            ? extract_client_ip_req(req, trusted_hops, client_ip_header)
+            : req.peer_address.ip()
+        let rid = request_id(req) ?? (res.headers.get("x-request-id") !? "")
+
+        let entry = AccessLogEntry {
+            method: req.method
+            path: req.path
+            query_string: req.query_string
+            status: res.status
+            duration_ms: dur_us / 1000
+            duration_us: dur_us
+            client_ip: ip
+            request_id: rid
+            response_bytes: res.body.bytes
+        }
+        if isset(sink) {
+            sink(entry)
+        } else {
+            let line = entry.method + " " + entry.path + " " + entry.status + " " + entry.duration_ms + "ms ip=" + entry.client_ip
+            if entry.request_id.bytes > 0 : line = line + " req_id=" + entry.request_id
+            println(line)
+        }
+        return res
+    }
+}
+
+/// Decoded credentials from an HTTP `Authorization: Basic ...` header.
++ class BasicCredentials {
+    /// Decoded username.
+    + username: String
+    /// Decoded password.
+    + password: String
+}
+
+/// Parses an HTTP `Authorization: Basic <base64>` header value into `BasicCredentials`,
+/// returning `null` if the header is missing, uses another scheme, or is malformed.
++ fn parse_basic_auth(header: local &[u8]) ?BasicCredentials {
+    let trimmed = trim_ascii_ws(header)
+    if trimmed.length < 6 : return null
+    if !trimmed.view(0, 6).equals_ignore_ascii_case("Basic ") : return null
+    let b64 = trim_ascii_ws(trimmed.view(6, trimmed.length - 6))
+    if b64.length == 0 : return null
+    let decoded = crypto.base64_decode(b64) ! return null
+    let sep = decoded.index_of_byte(':') ! return null
+    let user = decoded.range(0, sep)
+    let pass = decoded.range(sep + 1, decoded.bytes - sep - 1)
+    return BasicCredentials { username: user, password: pass }
+}
+
+class BasicUserNode $atomic {
+    username: String
+    password: String
+    next: ?BasicUserNode (null)
+}
+
+/// Configuration for `basic_auth_middleware` and `basic_auth_direct_middleware`.
++ class BasicAuthOptions {
+    /// Authentication realm included in the `WWW-Authenticate` challenge; defaults to `"Restricted"`.
+    + realm: String ("Restricted")
+    /// Static map of `username => password` pairs verified using constant-time comparison.
+    /// Ignored when `verify_fn` is set.
+    + users: Map[String] (.{})
+    /// Optional custom credential verifier `(username, password) -> bool` (recommended when
+    /// verifying hashed passwords with `crypto.argon2_verify` / `crypto.bcrypt_verify`).
+    + verify_fn: ?atomic fn(String, String)(bool) (null)
+    /// Optional custom 401 response builder (`Middleware` only); `WWW-Authenticate` is added automatically.
+    + on_unauthorized: ?atomic fn(http.Request)(http.Response) (null)
+}
+
+/// Returns the authenticated HTTP Basic username attached to `req` by `basic_auth_middleware`,
+/// or `null` if unauthenticated or middleware is not active.
++ fn basic_auth_user(req: http.Request) ?String {
+    return active_basic_users.get(request_key(req)) !? null
+}
+
+fn build_basic_user_list(users: Map[String]) ?BasicUserNode {
+    let head: ?BasicUserNode = null
+    each users as pass, user {
+        head = BasicUserNode { username: user, password: pass, next: head }
+    }
+    return head
+}
+
+fn verify_basic_user_list(head: ?BasicUserNode, username: String, password: String) bool {
+    let matched = false
+    let cur = head
+    while isset(cur) {
+        let user_ok = crypto.constant_time_equals(username, cur.username)
+        let pass_ok = crypto.constant_time_equals(password, cur.password)
+        if user_ok && pass_ok : matched = true
+        cur = cur.next
+    }
+    return matched
+}
+
+fn format_www_authenticate(scheme: String, realm: String) String {
+    if realm.bytes == 0 : return scheme
+    let buf = ByteBuffer.new(scheme.bytes + realm.bytes + 12)
+    buf.write(scheme)
+    buf.write(" realm=\"")
+    each realm as ch {
+        if ch < 0x20 || ch == 0x7f : continue
+        if ch == '"' || ch == '\\' : buf.write_byte('\\')
+        buf.write_byte(ch)
+    }
+    buf.write_byte('"')
+    return buf.into_string()
+}
+
+/// Creates an HTTP Basic authentication middleware using constant-time credential comparison
+/// and emitting `401 Unauthorized` with a `WWW-Authenticate: Basic realm="..."` header.
++ fn basic_auth_middleware(options: BasicAuthOptions) Middleware {
+    let challenge = format_www_authenticate("Basic", options.realm.bytes > 0 ? options.realm : "Restricted")
+    let user_list = build_basic_user_list(options.users)
+    let verify_fn = options.verify_fn
+    let on_unauthorized = options.on_unauthorized
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let auth = req.header("authorization") !? ""
+        let creds = parse_basic_auth(auth)
+        let ok = false
+        if isset(creds) {
+            if isset(verify_fn) : ok = verify_fn(creds.username, creds.password)
+            else : ok = verify_basic_user_list(user_list, creds.username, creds.password)
+        }
+        if !ok || !isset(creds) {
+            let res = isset(on_unauthorized) ? on_unauthorized(req) : http.Response.text("Unauthorized", 401)
+            if !res.headers.has("www-authenticate") : res.headers.append("WWW-Authenticate", challenge)
+            return res
+        }
+
+        let rkey = request_key(req)
+        let prev = active_basic_users.get(rkey) !? null
+        active_basic_users.set(rkey, creds.username)
+        defer {
+            if isset(prev) : active_basic_users.set(rkey, prev)
+            else : active_basic_users.remove(rkey)
+        }
+        return next(req)
+    }
+}
+
+/// Zero-copy `DirectMiddleware` HTTP Basic authentication for `http.DirectHandler`.
++ fn basic_auth_direct_middleware(options: BasicAuthOptions) DirectMiddleware {
+    let challenge = format_www_authenticate("Basic", options.realm.bytes > 0 ? options.realm : "Restricted")
+    let user_list = build_basic_user_list(options.users)
+    let verify_fn = options.verify_fn
+
+    return fn(req: &http.RequestView, res: http.ResponseWriter, next: http.DirectHandler) {
+        let auth = req.header_view("authorization") !? ""
+        let creds = parse_basic_auth(auth)
+        let ok = false
+        if isset(creds) {
+            if isset(verify_fn) : ok = verify_fn(creds.username, creds.password)
+            else : ok = verify_basic_user_list(user_list, creds.username, creds.password)
+        }
+        if !ok {
+            let hdrs = http.Headers.new()
+            hdrs.append("WWW-Authenticate", challenge)
+            res.send("Unauthorized", 401, "text/plain; charset=utf-8", hdrs)
+            return
+        }
+        next(req, res)
+    }
+}
+
+/// Extracts the Bearer token from `Authorization: Bearer <token>` on `req`, or `null` when absent.
++ fn bearer_token(req: http.Request) ?String {
+    let auth = req.header("authorization") ! return null
+    let tok = extract_bearer_view(auth) ?! return null
+    return tok.to_string()
+}
+
+/// Zero-copy extraction of the Bearer token from `Authorization: Bearer <token>` on `&http.RequestView`.
++ fn bearer_token_view(req: &http.RequestView) ?local &[u8] {
+    let auth = req.header_view("authorization") ! return null
+    return extract_bearer_view(auth)
+}
+
+fn extract_bearer_view(header: local &[u8]) ?local &[u8] {
+    let trimmed = trim_ascii_ws(header)
+    if trimmed.length < 7 : return null
+    if !trimmed.view(0, 7).equals_ignore_ascii_case("Bearer ") : return null
+    let token = trim_ascii_ws(trimmed.view(7, trimmed.length - 7))
+    if token.length == 0 : return null
+    return token
+}
+
+/// Configuration for `bearer_auth_middleware` and `bearer_auth_direct_middleware`.
++ class BearerAuthOptions {
+    /// Token verifier returning `true` when the submitted Bearer token is valid.
+    + verify_fn: atomic fn(String)(bool)
+    /// Optional realm included in `WWW-Authenticate: Bearer realm="..."`.
+    + realm: String ("")
+    /// Optional custom 401 response builder (`Middleware` only); `WWW-Authenticate` is added automatically.
+    + on_unauthorized: ?atomic fn(http.Request)(http.Response) (null)
+}
+
+/// Creates a Bearer token authentication middleware checking `Authorization: Bearer <token>`
+/// via `options.verify_fn` and responding with `401 Unauthorized` + `WWW-Authenticate: Bearer`.
++ fn bearer_auth_middleware(options: BearerAuthOptions) Middleware {
+    let challenge = format_www_authenticate("Bearer", options.realm)
+    let verify_fn = options.verify_fn
+    let on_unauthorized = options.on_unauthorized
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let token = bearer_token(req)
+        if !isset(token) || !verify_fn(token) {
+            let res = isset(on_unauthorized) ? on_unauthorized(req) : http.Response.text("Unauthorized", 401)
+            if !res.headers.has("www-authenticate") : res.headers.append("WWW-Authenticate", challenge)
+            return res
+        }
+        return next(req)
+    }
+}
+
+/// Zero-copy `DirectMiddleware` Bearer token authentication for `http.DirectHandler`.
++ fn bearer_auth_direct_middleware(options: BearerAuthOptions) DirectMiddleware {
+    let challenge = format_www_authenticate("Bearer", options.realm)
+    let verify_fn = options.verify_fn
+
+    return fn(req: &http.RequestView, res: http.ResponseWriter, next: http.DirectHandler) {
+        let tok_view = bearer_token_view(req)
+        if !isset(tok_view) || !verify_fn(tok_view.to_string()) {
+            let hdrs = http.Headers.new()
+            hdrs.append("WWW-Authenticate", challenge)
+            res.send("Unauthorized", 401, "text/plain; charset=utf-8", hdrs)
+            return
+        }
+        next(req, res)
+    }
+}
+
+/// Applies `Cache-Control: <value>` onto `headers` when no `Cache-Control` header is already set.
++ fn apply_cache_control(headers: http.Headers, value: String) {
+    if value.bytes == 0 : return
+    if !headers.has("cache-control") : headers.append("Cache-Control", value)
+}
+
+/// Creates a middleware that sets `Cache-Control: <value>` on responses that do not already
+/// define their own `Cache-Control` header.
++ fn cache_control_middleware(value: String) Middleware {
+    return fn(req: http.Request, next: Handler) http.Response {
+        let res = next(req)
+        apply_cache_control(res.headers, value)
+        return res
+    }
+}
+
+/// Creates a middleware that sets `Cache-Control: no-store` on responses (unless overridden by
+/// a route), preventing browsers and shared proxies from caching authenticated or sensitive data.
++ fn no_store_middleware() Middleware {
+    return cache_control_middleware("no-store")
+}

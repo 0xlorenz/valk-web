@@ -1,8 +1,15 @@
 use valk.crypto
 use valk.http
+use valk.io
 use valk.time
 
 value COOKIE_ENC_DOMAIN ("valk-web-cookie-enc-v1")
+/// Default maximum number of cookies parsed from a single `Cookie` request header.
++ value DEFAULT_MAX_COOKIES (128)
+// Base64url length of a 32-byte HMAC-SHA256 tag (unpadded)
+value COOKIE_HMAC_SIG_B64_SIZE (43)
+// Overhead of AES-256-GCM seal: 12-byte nonce + 16-byte tag
+value COOKIE_SEAL_OVERHEAD (28)
 
 /// Attributes used when formatting or attaching a `Set-Cookie` header.
 ///
@@ -15,12 +22,38 @@ value COOKIE_ENC_DOMAIN ("valk-web-cookie-enc-v1")
     + domain: ?String (null)
     /// Cookie lifetime in seconds (`Max-Age`); `null` creates a browser session cookie.
     + max_age: ?int (null)
+    /// Optional absolute expiry timestamp (`Expires`). Browsers prefer `max_age` when both are set.
+    + expires: ?time.DateTime (null)
     /// Marks the cookie `HttpOnly` so page scripts cannot read it; defaults to `true`.
     + http_only: bool (true)
     /// Marks the cookie `Secure` so browsers send it over HTTPS only; defaults to `true`.
     + secure: bool (true)
     /// `SameSite` policy: `"Lax"`, `"Strict"`, or `"None"`; defaults to `"Lax"`.
     + same_site: String ("Lax")
+    /// Marks the cookie `Partitioned` (CHIPS — Cookies Having Independent Partitioned State).
+    /// Browsers require `secure: true` and `path: "/"` for partitioned cookies.
+    + partitioned: bool (false)
+
+    /// Validates cookie attributes against browser rules.
+    ///
+    /// Throws `CookieError.invalid` when `same_site` is not `"Lax"`, `"Strict"`, or `"None"`,
+    /// when `SameSite=None` is combined with `secure: false`, or when `partitioned: true`
+    /// is combined with `secure: false` or a non-root `path`.
+    + fn validate() !CookieError {
+        let is_lax = this.same_site.equals_ignore_ascii_case("lax")
+        let is_strict = this.same_site.equals_ignore_ascii_case("strict")
+        let is_none = this.same_site.equals_ignore_ascii_case("none")
+        if !is_lax && !is_strict && !is_none {
+            throw .invalid("Invalid SameSite attribute: expected Lax, Strict, or None")
+        }
+        if is_none && !this.secure {
+            throw .invalid("SameSite=None cookies require secure: true")
+        }
+        if this.partitioned {
+            if !this.secure : throw .invalid("Partitioned cookies require secure: true")
+            if this.path != "/" : throw .invalid("Partitioned cookies require path: \"/\"")
+        }
+    }
 
     /// Converts these options with `name` and `value` into a `valk.http.Cookie`.
     + fn to_http_cookie(name: String, value: String) http.Cookie {
@@ -28,6 +61,7 @@ value COOKIE_ENC_DOMAIN ("valk-web-cookie-enc-v1")
         cookie.path = this.path
         cookie.domain = this.domain
         cookie.max_age = this.max_age
+        cookie.expires = this.expires
         cookie.http_only = this.http_only
         cookie.secure = this.secure
         cookie.same_site = parse_same_site(this.same_site)
@@ -35,8 +69,84 @@ value COOKIE_ENC_DOMAIN ("valk-web-cookie-enc-v1")
     }
 
     /// Formats a `Set-Cookie` header value for `name` and `value` using these options.
+    ///
+    /// Returns an empty string when `name` or `value` contains characters illegal in a cookie header.
     + fn format(name: String, value: String) String {
-        return this.to_http_cookie(name, value).to_header()
+        if !is_valid_cookie_name(name) || !is_valid_cookie_value(value) : return ""
+        let buf = ByteBuffer.new(name.bytes + value.bytes + 80)
+        this.format_into(name, value, buf) ! return ""
+        return buf.into_string()
+    }
+
+    /// Writes the formatted `Set-Cookie` header value for `name` and `value` to `out`,
+    /// returning the bytes written (0 when `name` or `value` is invalid).
+    + fn format_into(name: local &[u8], value: local &[u8], out: io.Writer) uint !io.IoError {
+        if !is_valid_cookie_name(name) || !is_valid_cookie_value(value) : return 0
+        let written: uint = 0
+        io.write_all(out, name) !>
+        written += name.length
+        io.write_all(out, "=") !>
+        written += 1
+
+        let needs_quote = slice_contains_byte(value, ' ') || slice_contains_byte(value, ',')
+        if needs_quote {
+            io.write_all(out, "\"") !>
+            written += 1
+        }
+        io.write_all(out, value) !>
+        written += value.length
+        if needs_quote {
+            io.write_all(out, "\"") !>
+            written += 1
+        }
+
+        if this.path.bytes > 0 && is_valid_cookie_attr(this.path) {
+            io.write_all(out, "; Path=") !>
+            io.write_all(out, this.path) !>
+            written += 7 + this.path.bytes
+        }
+        let domain = this.domain
+        if isset(domain) && domain.bytes > 0 && is_valid_cookie_attr(domain) {
+            io.write_all(out, "; Domain=") !>
+            io.write_all(out, domain) !>
+            written += 9 + domain.bytes
+        }
+        let expires = this.expires
+        if isset(expires) {
+            io.write_all(out, "; Expires=") !>
+            let date_buf: [u8 x 29] = { 0... }
+            let dn = http.format_date_in(expires, &date_buf)
+            io.write_all(out, &date_buf[0 .. dn]) !>
+            written += 10 + dn
+        }
+        let max_age = this.max_age
+        if isset(max_age) {
+            io.write_all(out, "; Max-Age=") !>
+            written += 10 + max_age.to_base_into(10, out) !>
+        }
+        if this.secure {
+            io.write_all(out, "; Secure") !>
+            written += 8
+        }
+        if this.http_only {
+            io.write_all(out, "; HttpOnly") !>
+            written += 10
+        }
+        if this.same_site.equals_ignore_ascii_case("strict") {
+            io.write_all(out, "; SameSite=Strict") !>
+            written += 17
+        } else if this.same_site.equals_ignore_ascii_case("none") {
+            io.write_all(out, "; SameSite=None") !>
+            written += 15
+        } else {
+            io.write_all(out, "; SameSite=Lax") !>
+            written += 14
+        }
+        if this.partitioned {
+            io.write_all(out, "; Partitioned") !>
+            written += 13
+        }
+        return written
     }
 
     /// Returns a copy of these options.
@@ -45,9 +155,11 @@ value COOKIE_ENC_DOMAIN ("valk-web-cookie-enc-v1")
             path: this.path
             domain: this.domain
             max_age: this.max_age
+            expires: this.expires
             http_only: this.http_only
             secure: this.secure
             same_site: this.same_site
+            partitioned: this.partitioned
         }
     }
 }
@@ -58,20 +170,357 @@ fn parse_same_site(value: String) http.SameSite {
     return http.SameSite.lax
 }
 
-fn derive_encryption_key(key: String) String !CookieError {
-    if key.bytes == 0 : throw .key("Cookie encryption key must not be empty")
+fn slice_contains_byte(data: local &[u8], target: u8) bool {
+    let idx = data.index_of_byte(target) !? data.length
+    return idx < data.length
+}
+
+fn is_valid_cookie_name(name: local &[u8]) bool {
+    if name.length == 0 : return false
+    let i: uint = 0
+    while i < name.length {
+        let ch = name[i++]
+        if ch <= ' ' || ch >= 127 : return false
+        if ch == '(' || ch == ')' || ch == '<' || ch == '>' || ch == '@' || ch == ',' : return false
+        if ch == ';' || ch == ':' || ch == '\\' || ch == '"' || ch == '/' : return false
+        if ch == '[' || ch == ']' || ch == '?' || ch == '=' || ch == '{' || ch == '}' : return false
+    }
+    return true
+}
+
+fn is_valid_cookie_value(value: local &[u8]) bool {
+    let i: uint = 0
+    while i < value.length {
+        let ch = value[i++]
+        if ch < ' ' || ch >= 127 : return false
+        if ch == '"' || ch == ';' || ch == '\\' : return false
+    }
+    return true
+}
+
+fn is_valid_cookie_attr(value: local &[u8]) bool {
+    let i: uint = 0
+    while i < value.length {
+        let ch = value[i++]
+        if ch < ' ' || ch >= 127 || ch == ';' : return false
+    }
+    return true
+}
+
+// Normalizes an HMAC-SHA256 key once: per RFC 2104, keys > 64 bytes are equivalent to SHA-256(key)
+fn normalize_hmac_key(secret: local &[u8]) String !CookieError {
+    if secret.length == 0 : throw .key("Cookie signing secret must not be empty")
+    if secret.length > 64 : return crypto.hash(secret, crypto.HashAlgorithm.sha256)
+    return secret.to_string()
+}
+
+fn derive_encryption_key(key: local &[u8]) String !CookieError {
+    if key.length == 0 : throw .key("Cookie encryption key must not be empty")
     return crypto.Hmac.sign(key, crypto.HashAlgorithm.sha256, COOKIE_ENC_DOMAIN)
+}
+
+// Computes HMAC-SHA256 into `out_mac` (must hold 32 bytes).
+// When `aad` is empty, hashes `payload_b64` directly (wire-compatible with v0.2.1).
+// When `aad` is non-empty, domain-separates with `0x00 || u64_be(aad.length) || aad || payload_b64`.
+fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local &[u8], out_mac: local mut &[u8]) {
+    let h = crypto.Hmac.new(crypto.HashAlgorithm.sha256, secret)
+    if aad.length > 0 {
+        let len_hdr: [u8 x 9] = { 0... }
+        let n = aad.length.to(u64)
+        len_hdr[0] = 0
+        len_hdr[1] = ((n >> 56) & 0xFF).to(u8)
+        len_hdr[2] = ((n >> 48) & 0xFF).to(u8)
+        len_hdr[3] = ((n >> 40) & 0xFF).to(u8)
+        len_hdr[4] = ((n >> 32) & 0xFF).to(u8)
+        len_hdr[5] = ((n >> 24) & 0xFF).to(u8)
+        len_hdr[6] = ((n >> 16) & 0xFF).to(u8)
+        len_hdr[7] = ((n >> 8) & 0xFF).to(u8)
+        len_hdr[8] = (n & 0xFF).to(u8)
+        h.update(&len_hdr)
+        h.update(aad)
+    }
+    h.update(payload_b64)
+    h.finish(out_mac)
+}
+
+/// Thread-safe reusable HMAC-SHA256 cookie signer supporting zero-downtime key rotation and
+/// zero-allocation buffer-reusing APIs (`sign_in`, `verify_in`, `sign_into`, `verify_into`).
+///
+/// Signs with the primary secret and verifies against the primary secret followed by any
+/// configured fallback secrets.
++ class CookieSigner $atomic {
+    - primary: String
+    - fallbacks: Array[String]
+
+    /// Creates a `CookieSigner` with `secret` as the primary signing key and optional
+    /// `fallbacks` accepted during verification for zero-downtime key rotation.
+    ///
+    /// Throws `CookieError.key` when `secret` or any fallback secret is empty.
+    + static fn new(secret: local &[u8], fallbacks: ?Array[String] (null)) SELF !CookieError {
+        let primary = normalize_hmac_key(secret) !>
+        let fb = Array[String].new()
+        if isset(fallbacks) {
+            each fallbacks as s {
+                let norm = normalize_hmac_key(s) !>
+                fb.append(norm)
+            }
+        }
+        return SELF { primary: primary, fallbacks: fb }
+    }
+
+    /// Returns the exact byte length produced by `sign_in` for a plaintext of `value_len` bytes.
+    + static fn signed_size(value_len: uint) uint {
+        return base64url_encoded_size(value_len) + 1 + COOKIE_HMAC_SIG_B64_SIZE
+    }
+
+    /// Returns an upper bound on the decoded plaintext size for a signed token of `signed_len` bytes.
+    + static fn max_verified_size(signed_len: uint) uint {
+        if signed_len <= 1 + COOKIE_HMAC_SIG_B64_SIZE : return 0
+        return base64url_decoded_size(signed_len - 1 - COOKIE_HMAC_SIG_B64_SIZE)
+    }
+
+    /// Signs `value` with the primary secret (and optional `aad`), returning `<payload>.<sig>`.
+    + fn sign(value: local &[u8], aad: local &[u8] ("")) String @threadsafe {
+        let needed = SELF.signed_size(value.length)
+        if needed <= 256 {
+            let buf: [u8 x 256] = { 0... }
+            let n = this.sign_in(value, &buf, aad)
+            return (&buf[0 .. n]).to_string()
+        }
+        let buf = [u8]{ 0 x needed }
+        let n = this.sign_in(value, buf, aad)
+        return buf.view(0, n).to_string()
+    }
+
+    /// Signs `value` directly into `out`, returning the number of bytes written.
+    ///
+    /// `out` must hold at least `CookieSigner.signed_size(value.length)` bytes; a shorter buffer panics.
+    + fn sign_in(value: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint @threadsafe {
+        let needed = SELF.signed_size(value.length)
+        if out.length < needed : panic("CookieSigner.sign_in: output buffer too small")
+        let payload_len = base64url_encode_in(value, out)
+        out[payload_len] = '.'
+        let mac: [u8 x 32] = { 0... }
+        compute_cookie_mac(out.view(0, payload_len), this.primary, aad, &mac)
+        let sig_len = base64url_encode_in(&mac, out.view(payload_len + 1, out.length - payload_len - 1))
+        return payload_len + 1 + sig_len
+    }
+
+    /// Writes the signed cookie token for `value` to `out`, returning the bytes written.
+    + fn sign_into(value: local &[u8], out: io.Writer, aad: local &[u8] ("")) uint !io.IoError @threadsafe {
+        let needed = SELF.signed_size(value.length)
+        if needed <= 256 {
+            let buf: [u8 x 256] = { 0... }
+            let n = this.sign_in(value, &buf, aad)
+            io.write_all(out, &buf[0 .. n]) !>
+            return n
+        }
+        let buf = [u8]{ 0 x needed }
+        let n = this.sign_in(value, buf, aad)
+        io.write_all(out, buf.view(0, n)) !>
+        return n
+    }
+
+    /// Verifies `signed` against the primary key and then any fallback keys, returning the original value.
+    + fn verify(signed: local &[u8], aad: local &[u8] ("")) String !CookieError @threadsafe {
+        let payload_b64, _ = this.verify_split(signed, aad) !>
+        return base64url_decode(payload_b64) !>
+    }
+
+    /// Verifies `signed` and writes the decoded plaintext directly into `out`, returning the bytes written.
+    ///
+    /// `out` must hold at least `CookieSigner.max_verified_size(signed.length)` bytes.
+    + fn verify_in(signed: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CookieError @threadsafe {
+        let payload_b64, _ = this.verify_split(signed, aad) !>
+        return base64url_decode_in(payload_b64, out) !>
+    }
+
+    /// Verifies `signed` and writes the decoded plaintext to `out`, returning the bytes written.
+    + fn verify_into(signed: local &[u8], out: io.Writer, aad: local &[u8] ("")) uint !CookieError @threadsafe {
+        let payload_b64, _ = this.verify_split(signed, aad) !>
+        let max_out = base64url_decoded_size(payload_b64.length)
+        if max_out <= 256 {
+            let buf: [u8 x 256] = { 0... }
+            let n = base64url_decode_in(payload_b64, &buf) !>
+            io.write_all(out, &buf[0 .. n]) ! throw .invalid("Failed to write verified cookie")
+            return n
+        }
+        let buf = [u8]{ 0 x max_out }
+        let n = base64url_decode_in(payload_b64, buf) !>
+        io.write_all(out, buf.view(0, n)) ! throw .invalid("Failed to write verified cookie")
+        return n
+    }
+
+    /// Returns true if `signed` is valid under a fallback secret (not the primary secret),
+    /// indicating the caller should re-sign and re-issue the cookie with the new primary key.
+    + fn needs_rekey(signed: local &[u8], aad: local &[u8] ("")) bool @threadsafe {
+        let _, used_fallback = this.verify_split(signed, aad) ! return false
+        return used_fallback
+    }
+
+    // Verifies signature and returns `(payload_b64, matched_fallback)`
+    fn verify_split(signed: local &[u8], aad: local &[u8]) (local &[u8], bool) !CookieError @threadsafe {
+        let payload_b64, sig_b64 = split_first_byte_view(signed, '.') ! {
+            throw .invalid("Malformed signed cookie")
+        }
+        if sig_b64.length == 0 : throw .invalid("Malformed signed cookie")
+        let sig_max = base64url_decoded_size(sig_b64.length)
+        if sig_max > 64 : throw .signature("Cookie signature verification failed")
+        let sig_buf: [u8 x 64] = { 0... }
+        let sig_len = base64url_decode_in(sig_b64, &sig_buf) !>
+        if sig_len != 32 : throw .signature("Cookie signature verification failed")
+        let sig_view: local &[u8] = &sig_buf[0 .. 32]
+
+        let expected: [u8 x 32] = { 0... }
+        compute_cookie_mac(payload_b64, this.primary, aad, &expected)
+        if crypto.constant_time_equals(&expected, sig_view) {
+            return (payload_b64, false)
+        }
+        each this.fallbacks as fb_key {
+            compute_cookie_mac(payload_b64, fb_key, aad, &expected)
+            if crypto.constant_time_equals(&expected, sig_view) {
+                return (payload_b64, true)
+            }
+        }
+        throw .signature("Cookie signature verification failed")
+    }
+}
+
+/// Thread-safe reusable AES-256-GCM cookie cipher that derives its 32-byte encryption keys
+/// once at construction time, supporting zero-downtime key rotation and buffer-reusing APIs.
++ class CookieCipher $atomic {
+    - primary_key: String
+    - fallback_keys: Array[String]
+
+    /// Creates a `CookieCipher` from `key` and optional `fallbacks` for zero-downtime key rotation.
+    ///
+    /// Throws `CookieError.key` when `key` or any fallback key is empty.
+    + static fn new(key: local &[u8], fallbacks: ?Array[String] (null)) SELF !CookieError {
+        let primary = derive_encryption_key(key) !>
+        let fb = Array[String].new()
+        if isset(fallbacks) {
+            each fallbacks as k {
+                let derived = derive_encryption_key(k) !>
+                fb.append(derived)
+            }
+        }
+        return SELF { primary_key: primary, fallback_keys: fb }
+    }
+
+    /// Returns the exact base64url token size produced by `encrypt_in` for `plaintext_len` bytes.
+    + static fn encrypted_size(plaintext_len: uint) uint {
+        return base64url_encoded_size(sat_add_uint(plaintext_len, COOKIE_SEAL_OVERHEAD))
+    }
+
+    /// Returns an upper bound on the decrypted plaintext size for a token of `token_len` bytes.
+    + static fn max_decrypted_size(token_len: uint) uint {
+        let raw = base64url_decoded_size(token_len)
+        return raw > COOKIE_SEAL_OVERHEAD ? raw - COOKIE_SEAL_OVERHEAD : 0
+    }
+
+    /// Encrypts and authenticates `value` with the primary key and a fresh 12-byte random nonce.
+    + fn encrypt(value: local &[u8], aad: local &[u8] ("")) String !CookieError @threadsafe {
+        let sealed = crypto.seal(value, this.primary_key, aad) ! {
+            throw .decrypt("Failed to encrypt cookie value")
+        }
+        return base64url_encode(sealed)
+    }
+
+    /// Encrypts `value` and writes the base64url token directly into `out`, returning bytes written.
+    ///
+    /// `out` must hold at least `CookieCipher.encrypted_size(value.length)` bytes.
+    + fn encrypt_in(value: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CookieError @threadsafe {
+        let needed = SELF.encrypted_size(value.length)
+        if out.length < needed : panic("CookieCipher.encrypt_in: output buffer too small")
+        let sealed = crypto.seal(value, this.primary_key, aad) ! {
+            throw .decrypt("Failed to encrypt cookie value")
+        }
+        return base64url_encode_in(sealed, out)
+    }
+
+    /// Encrypts `value` and writes the base64url token to `out`, returning bytes written.
+    + fn encrypt_into(value: local &[u8], out: io.Writer, aad: local &[u8] ("")) uint !CookieError @threadsafe {
+        let token = this.encrypt(value, aad) !>
+        io.write_all(out, token) ! throw .invalid("Failed to write encrypted cookie")
+        return token.bytes
+    }
+
+    /// Decrypts and authenticates `token` using the primary key and then any fallback keys.
+    + fn decrypt(token: local &[u8], aad: local &[u8] ("")) String !CookieError @threadsafe {
+        let plain, _ = this.decrypt_with_status(token, aad) !>
+        return plain
+    }
+
+    /// Decrypts `token` and writes the plaintext into `out`, returning bytes written.
+    ///
+    /// `out` must hold at least `CookieCipher.max_decrypted_size(token.length)` bytes.
+    + fn decrypt_in(token: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CookieError @threadsafe {
+        let plain = this.decrypt(token, aad) !>
+        if out.length < plain.bytes : panic("CookieCipher.decrypt_in: output buffer too small")
+        let i: uint = 0
+        while i < plain.bytes {
+            out[i] = plain[i]
+            i++
+        }
+        return plain.bytes
+    }
+
+    /// Decrypts `token` and writes the plaintext to `out`, returning bytes written.
+    + fn decrypt_into(token: local &[u8], out: io.Writer, aad: local &[u8] ("")) uint !CookieError @threadsafe {
+        let plain = this.decrypt(token, aad) !>
+        io.write_all(out, plain) ! throw .invalid("Failed to write decrypted cookie")
+        return plain.bytes
+    }
+
+    // Decrypts and returns `(plaintext, matched_fallback)`
+    fn decrypt_with_status(token: local &[u8], aad: local &[u8]) (String, bool) !CookieError @threadsafe {
+        let max_raw = base64url_decoded_size(token.length)
+        if max_raw <= 256 {
+            let raw_buf: [u8 x 256] = { 0... }
+            let raw_len = base64url_decode_in(token, &raw_buf) !>
+            return this.unseal_any(&raw_buf[0 .. raw_len], aad) !>
+        }
+        let raw_buf = [u8]{ 0 x max_raw }
+        let raw_len = base64url_decode_in(token, raw_buf) !>
+        return this.unseal_any(raw_buf.view(0, raw_len), aad) !>
+    }
+
+    fn unseal_any(sealed: local &[u8], aad: local &[u8]) (String, bool) !CookieError @threadsafe {
+        let primary_res = crypto.unseal(sealed, this.primary_key, aad) !? null
+        if isset(primary_res) : return (primary_res, false)
+        each this.fallback_keys as fb_key {
+            let res = crypto.unseal(sealed, fb_key, aad) !? null
+            if isset(res) : return (res, true)
+        }
+        throw .decrypt("Failed to decrypt or authenticate cookie")
+    }
 }
 
 /// Signs `value` with HMAC-SHA256 using `secret`, returning a cookie-safe base64url token
 /// of the form `<payload>.<signature>`.
 ///
+/// Optional `aad` binds additional authenticated data (such as a cookie name or purpose) to
+/// prevent cookie-swap attacks; empty `aad` (default) is wire-compatible with unsigned-AAD tokens.
 /// Throws `key` when `secret` is empty.
-+ fn sign_cookie(value: String, secret: String) String !CookieError {
-    if secret.bytes == 0 : throw .key("Cookie signing secret must not be empty")
-    let payload = base64url_encode(value)
-    let mac = crypto.Hmac.sign(payload, crypto.HashAlgorithm.sha256, secret)
-    return payload + "." + base64url_encode(mac)
++ fn sign_cookie(value: local &[u8], secret: local &[u8], aad: local &[u8] ("")) String !CookieError {
+    if secret.length == 0 : throw .key("Cookie signing secret must not be empty")
+    let needed = CookieSigner.signed_size(value.length)
+    if needed <= 256 {
+        let buf: [u8 x 256] = { 0... }
+        let payload_len = base64url_encode_in(value, &buf)
+        buf[payload_len] = '.'
+        let mac: [u8 x 32] = { 0... }
+        compute_cookie_mac(&buf[0 .. payload_len], secret, aad, &mac)
+        let sig_len = base64url_encode_in(&mac, &buf[payload_len + 1 .. 256 - payload_len - 1])
+        return (&buf[0 .. payload_len + 1 + sig_len]).to_string()
+    }
+    let buf = [u8]{ 0 x needed }
+    let payload_len = base64url_encode_in(value, buf)
+    buf[payload_len] = '.'
+    let mac: [u8 x 32] = { 0... }
+    compute_cookie_mac(buf.view(0, payload_len), secret, aad, &mac)
+    let sig_len = base64url_encode_in(&mac, buf.view(payload_len + 1, buf.length - payload_len - 1))
+    return buf.view(0, payload_len + 1 + sig_len).to_string()
 }
 
 /// Verifies a token produced by `sign_cookie` using constant-time HMAC-SHA256 comparison
@@ -79,17 +528,55 @@ fn derive_encryption_key(key: String) String !CookieError {
 ///
 /// Throws `key` when `secret` is empty, `invalid` when the format or encoding is malformed,
 /// and `signature` when verification fails.
-+ fn verify_cookie(signed: String, secret: String) String !CookieError {
-    if secret.bytes == 0 : throw .key("Cookie signing secret must not be empty")
-    let payload_b64, sig_b64 = split_first_byte(signed, '.') ! {
++ fn verify_cookie(signed: local &[u8], secret: local &[u8], aad: local &[u8] ("")) String !CookieError {
+    if secret.length == 0 : throw .key("Cookie signing secret must not be empty")
+    let payload_b64, sig_b64 = split_first_byte_view(signed, '.') ! {
         throw .invalid("Malformed signed cookie")
     }
-    if sig_b64.bytes == 0 : throw .invalid("Malformed signed cookie")
-    let sig = base64url_decode(sig_b64) !>
-    if !crypto.Hmac.verify(payload_b64, sig, crypto.HashAlgorithm.sha256, secret) {
+    if sig_b64.length == 0 : throw .invalid("Malformed signed cookie")
+    let sig_max = base64url_decoded_size(sig_b64.length)
+    if sig_max > 64 : throw .signature("Cookie signature verification failed")
+    let sig_buf: [u8 x 64] = { 0... }
+    let sig_len = base64url_decode_in(sig_b64, &sig_buf) !>
+    if sig_len != 32 : throw .signature("Cookie signature verification failed")
+
+    let expected: [u8 x 32] = { 0... }
+    compute_cookie_mac(payload_b64, secret, aad, &expected)
+    if !crypto.constant_time_equals(&expected, &sig_buf[0 .. 32]) {
         throw .signature("Cookie signature verification failed")
     }
     return base64url_decode(payload_b64) !>
+}
+
+/// Verifies a signed cookie against a list of candidate `secrets` (for zero-downtime key rotation),
+/// trying each non-empty secret in order.
+///
+/// Throws `key` when `secrets` is empty or contains only empty strings.
++ fn verify_cookie_any(signed: local &[u8], secrets: Array[String], aad: local &[u8] ("")) String !CookieError {
+    if secrets.length == 0 : throw .key("Cookie signing secrets must not be empty")
+    let payload_b64, sig_b64 = split_first_byte_view(signed, '.') ! {
+        throw .invalid("Malformed signed cookie")
+    }
+    if sig_b64.length == 0 : throw .invalid("Malformed signed cookie")
+    let sig_max = base64url_decoded_size(sig_b64.length)
+    if sig_max > 64 : throw .signature("Cookie signature verification failed")
+    let sig_buf: [u8 x 64] = { 0... }
+    let sig_len = base64url_decode_in(sig_b64, &sig_buf) !>
+    if sig_len != 32 : throw .signature("Cookie signature verification failed")
+    let sig_view: local &[u8] = &sig_buf[0 .. 32]
+
+    let tried_any = false
+    let expected: [u8 x 32] = { 0... }
+    each secrets as sec {
+        if sec.bytes == 0 : continue
+        tried_any = true
+        compute_cookie_mac(payload_b64, sec, aad, &expected)
+        if crypto.constant_time_equals(&expected, sig_view) {
+            return base64url_decode(payload_b64) !>
+        }
+    }
+    if !tried_any : throw .key("Cookie signing secrets must not be empty")
+    throw .signature("Cookie signature verification failed")
 }
 
 /// Encrypts and authenticates `value` with AES-256-GCM using a key derived from `key` and
@@ -98,7 +585,7 @@ fn derive_encryption_key(key: String) String !CookieError {
 /// Optional `aad` binds additional authenticated data (such as a cookie name) to the
 /// ciphertext; the exact same `aad` must be passed to `decrypt_cookie`.
 /// Throws `key` when `key` is empty.
-+ fn encrypt_cookie(value: String, key: String, aad: String ("")) String !CookieError {
++ fn encrypt_cookie(value: local &[u8], key: local &[u8], aad: local &[u8] ("")) String !CookieError {
     let enc_key = derive_encryption_key(key) !>
     let sealed = crypto.seal(value, enc_key, aad) ! {
         throw .decrypt("Failed to encrypt cookie value")
@@ -110,12 +597,42 @@ fn derive_encryption_key(key: String) String !CookieError {
 ///
 /// Throws `key` when `key` is empty, `invalid` when the token is not valid base64url,
 /// and `decrypt` when the authentication tag, key, or `aad` does not match.
-+ fn decrypt_cookie(token: String, key: String, aad: String ("")) String !CookieError {
++ fn decrypt_cookie(token: local &[u8], key: local &[u8], aad: local &[u8] ("")) String !CookieError {
     let enc_key = derive_encryption_key(key) !>
-    let sealed = base64url_decode(token) !>
-    return crypto.unseal(sealed, enc_key, aad) ! {
+    let max_raw = base64url_decoded_size(token.length)
+    if max_raw <= 256 {
+        let raw_buf: [u8 x 256] = { 0... }
+        let raw_len = base64url_decode_in(token, &raw_buf) !>
+        return crypto.unseal(&raw_buf[0 .. raw_len], enc_key, aad) ! {
+            throw .decrypt("Failed to decrypt or authenticate cookie")
+        }
+    }
+    let raw_buf = [u8]{ 0 x max_raw }
+    let raw_len = base64url_decode_in(token, raw_buf) !>
+    return crypto.unseal(raw_buf.view(0, raw_len), enc_key, aad) ! {
         throw .decrypt("Failed to decrypt or authenticate cookie")
     }
+}
+
+/// Decrypts a token produced by `encrypt_cookie` against a list of candidate `keys`
+/// (for zero-downtime key rotation), trying each non-empty key in order.
++ fn decrypt_cookie_any(token: local &[u8], keys: Array[String], aad: local &[u8] ("")) String !CookieError {
+    if keys.length == 0 : throw .key("Cookie encryption keys must not be empty")
+    let max_raw = base64url_decoded_size(token.length)
+    let raw_buf = [u8]{ 0 x (max_raw > 0 ? max_raw : 1) }
+    let raw_len = base64url_decode_in(token, raw_buf) !>
+    let sealed = raw_buf.view(0, raw_len)
+
+    let tried_any = false
+    each keys as k {
+        if k.bytes == 0 : continue
+        tried_any = true
+        let enc_key = derive_encryption_key(k) ! continue
+        let plain = crypto.unseal(sealed, enc_key, aad) !? null
+        if isset(plain) : return plain
+    }
+    if !tried_any : throw .key("Cookie encryption keys must not be empty")
+    throw .decrypt("Failed to decrypt or authenticate cookie")
 }
 
 /// Formats a `Set-Cookie` header value for `name` and `value` with `options`.
@@ -124,28 +641,113 @@ fn derive_encryption_key(key: String) String !CookieError {
     return opts.format(name, value)
 }
 
+/// Writes a formatted `Set-Cookie` header value for `name` and `value` directly to `out`,
+/// returning the bytes written (0 when `name` or `value` is invalid).
++ fn format_set_cookie_into(name: local &[u8], value: local &[u8], out: io.Writer, options: ?CookieOptions (null)) uint !io.IoError {
+    let opts = options ?? CookieOptions {}
+    return opts.format_into(name, value, out) !>
+}
+
+/// Zero-copy view of one `name=value` pair parsed from a `Cookie` request header.
++ local struct CookieView {
+    /// Cookie name slice borrowing from the original header.
+    + name: local &[u8]
+    /// Cookie value slice borrowing from the original header (surrounding quotes stripped).
+    + value: local &[u8]
+}
+
+/// Zero-copy streaming scanner over a `Cookie` request header.
+///
+/// Stops after `max_cookies` valid entries (default `DEFAULT_MAX_COOKIES`) to bound CPU work.
++ local struct CookieScanner {
+    - data: local &[u8]
+    - pos: uint (0)
+    - count: uint (0)
+    - max_cookies: uint (DEFAULT_MAX_COOKIES)
+
+    /// Creates a scanner over `header` capped at `max_cookies` entries (`0` means unlimited).
+    + static fn new(header: local &[u8], max_cookies: uint (DEFAULT_MAX_COOKIES)) SELF {
+        return SELF { data: header, max_cookies: max_cookies }
+    }
+
+    /// Returns the next valid `name=value` cookie pair, or `null` when exhausted or at cap.
+    + fn next() ?CookieView {
+        let len = this.data.length
+        while this.pos < len {
+            if this.max_cookies > 0 && this.count >= this.max_cookies : return null
+            let end = this.data.index_of_byte(';', this.pos) !? len
+            let seg = trim_ascii_ws(this.data.view(this.pos, end - this.pos))
+            this.pos = end < len ? end + 1 : len
+            if seg.length == 0 : continue
+            let eq = seg.index_of_byte('=') ! continue
+            let key = trim_ascii_ws(seg.view(0, eq))
+            if key.length == 0 : continue
+            let val = unquote_cookie_view(trim_ascii_ws(seg.view(eq + 1, seg.length - eq - 1)))
+            this.count++
+            return CookieView { name: key, value: val }
+        }
+        return null
+    }
+}
+
+/// Iterates over cookies in `header` without allocating Strings or a Map.
+///
+/// Stops early when `callback` returns `false` or after `max_cookies` entries (`0` for unlimited).
++ fn each_cookie(header: local &[u8], callback: fn(local &[u8], local &[u8])(bool), max_cookies: uint (DEFAULT_MAX_COOKIES)) {
+    let scanner = CookieScanner.new(header, max_cookies)
+    while true {
+        let pair = scanner.next() ?! break
+        if !callback(pair.name, pair.value) : break
+    }
+}
+
+/// Finds the first cookie named `name` inside a raw `Cookie` header without allocating.
+///
+/// Respects `max_cookies` (`0` for unlimited) and strips surrounding double quotes from the value.
++ fn find_cookie_view(header: local &[u8], name: local &[u8], max_cookies: uint (DEFAULT_MAX_COOKIES)) ?local &[u8] {
+    if name.length == 0 || header.length == 0 : return null
+    let pos: uint = 0
+    let len = header.length
+    let count: uint = 0
+    while pos < len {
+        if max_cookies > 0 && count >= max_cookies : return null
+        let end = header.index_of_byte(';', pos) !? len
+        let seg = trim_ascii_ws(header.view(pos, end - pos))
+        pos = end < len ? end + 1 : len
+        if seg.length == 0 : continue
+        let eq = seg.index_of_byte('=') ! continue
+        let key = trim_ascii_ws(seg.view(0, eq))
+        if key.length == 0 : continue
+        count++
+        if key.length == name.length && key.equals(name) {
+            return unquote_cookie_view(trim_ascii_ws(seg.view(eq + 1, seg.length - eq - 1)))
+        }
+    }
+    return null
+}
+
 /// Parses a `Cookie` request header string into a `Map[String]` of cookie names to values.
 ///
-/// Preserves `=` inside values (such as base64), strips surrounding double quotes, and keeps
-/// the first occurrence when a name appears more than once.
-+ fn parse_cookies(header: String) Map[String] {
+/// Preserves `=` inside values (such as base64), strips surrounding double quotes, keeps
+/// the first occurrence when a name appears more than once, and caps the number of parsed
+/// cookies at `max_cookies` (default `DEFAULT_MAX_COOKIES`, `0` for unlimited) to prevent DoS.
++ fn parse_cookies(header: String, max_cookies: uint (DEFAULT_MAX_COOKIES)) Map[String] {
     let result = Map[String].new()
     if header.bytes == 0 : return result
-    let parts = header.split(";")
-    each parts as part {
-        let trimmed = part.trim(" ")
-        if trimmed.bytes == 0 : continue
-        let name, value = split_first_byte(trimmed, '=') ! continue
-        let key = name.trim(" ")
-        if key.bytes == 0 || result.has(key) : continue
-        result.set(key, unquote_cookie(value.trim(" ")))
+    let scanner = CookieScanner.new(header, 0)
+    while true {
+        if max_cookies > 0 && result.length >= max_cookies : break
+        let pair = scanner.next() ?! break
+        let key = pair.name.to_string()
+        if result.has(key) : continue
+        result.set(key, pair.value.to_string())
     }
     return result
 }
 
-fn unquote_cookie(value: String) String {
-    if value.bytes >= 2 && value[0] == '"' && value[value.bytes - 1] == '"' {
-        return value.range(1, value.bytes - 2)
+fn unquote_cookie_view(value: local &[u8]) local &[u8] {
+    if value.length >= 2 && value[0] == '"' && value[value.length - 1] == '"' {
+        return value.view(1, value.length - 2)
     }
     return value
 }
@@ -153,38 +755,66 @@ fn unquote_cookie(value: String) String {
 /// Attaches a `Set-Cookie` header to `res`.
 + fn set_cookie(res: http.Response, name: String, value: String, options: ?CookieOptions (null)) {
     let opts = options ?? CookieOptions {}
-    res.set_cookie(opts.to_http_cookie(name, value))
+    let formatted = opts.format(name, value)
+    if formatted.bytes == 0 : return
+    res.headers.append("Set-Cookie", formatted)
+}
+
+/// Appends a `Set-Cookie` header to `headers` (useful with `http.DirectHandler`).
++ fn set_cookie_header(headers: http.Headers, name: String, value: String, options: ?CookieOptions (null)) {
+    let opts = options ?? CookieOptions {}
+    let formatted = opts.format(name, value)
+    if formatted.bytes == 0 : return
+    headers.append("Set-Cookie", formatted)
 }
 
 /// Expires cookie `name` on `res` using the path, domain, and flags from `options`.
 + fn clear_cookie(res: http.Response, name: String, options: ?CookieOptions (null)) {
-    let opts = options ?? CookieOptions {}
-    let cookie = opts.to_http_cookie(name, "")
-    cookie.max_age = 0
-    cookie.expires = time.DateTime.from_unix_seconds(0) !? null
-    res.set_cookie(cookie)
+    clear_cookie_header(res.headers, name, options)
 }
 
-/// Signs `value` with `secret` and attaches it as cookie `name` on `res`.
-+ fn set_signed_cookie(res: http.Response, name: String, value: String, secret: String, options: ?CookieOptions (null)) !CookieError {
-    let token = sign_cookie(value, secret) !>
+/// Appends an expired `Set-Cookie` header to `headers` (useful with `http.DirectHandler`).
++ fn clear_cookie_header(headers: http.Headers, name: String, options: ?CookieOptions (null)) {
+    let opts = isset(options) ? options.clone() : CookieOptions {}
+    opts.max_age = 0
+    opts.expires = time.DateTime.from_unix_seconds(0) !? null
+    let formatted = opts.format(name, "")
+    if formatted.bytes == 0 : return
+    headers.append("Set-Cookie", formatted)
+}
+
+/// Signs `value` with `secret` (and optional `aad`) and attaches it as cookie `name` on `res`.
++ fn set_signed_cookie(res: http.Response, name: String, value: local &[u8], secret: local &[u8], options: ?CookieOptions (null), aad: local &[u8] ("")) !CookieError {
+    let token = sign_cookie(value, secret, aad) !>
     set_cookie(res, name, token, options)
 }
 
-/// Reads and verifies signed cookie `name` from `req`.
-+ fn get_signed_cookie(req: http.Request, name: String, secret: String) String !CookieError {
+/// Reads and verifies signed cookie `name` from `req` (with optional `aad`).
++ fn get_signed_cookie(req: http.Request, name: String, secret: local &[u8], aad: local &[u8] ("")) String !CookieError {
     let raw = req.cookie(name) ! throw .invalid("Cookie not found")
-    return verify_cookie(raw, secret) !>
+    return verify_cookie(raw, secret, aad) !>
+}
+
+/// Reads and verifies signed cookie `name` from a zero-copy `http.RequestView` (with optional `aad`).
++ fn get_signed_cookie_view(req: &http.RequestView, name: local &[u8], secret: local &[u8], aad: local &[u8] ("")) String !CookieError {
+    let raw = req.cookie_view(name) ! throw .invalid("Cookie not found")
+    return verify_cookie(raw, secret, aad) !>
 }
 
 /// Encrypts `value` with `key` (binding `name` as AAD) and attaches it to `res`.
-+ fn set_encrypted_cookie(res: http.Response, name: String, value: String, key: String, options: ?CookieOptions (null)) !CookieError {
++ fn set_encrypted_cookie(res: http.Response, name: String, value: local &[u8], key: local &[u8], options: ?CookieOptions (null)) !CookieError {
     let token = encrypt_cookie(value, key, name) !>
     set_cookie(res, name, token, options)
 }
 
 /// Reads and decrypts encrypted cookie `name` (with `name` as AAD) from `req`.
-+ fn get_encrypted_cookie(req: http.Request, name: String, key: String) String !CookieError {
++ fn get_encrypted_cookie(req: http.Request, name: String, key: local &[u8]) String !CookieError {
     let raw = req.cookie(name) ! throw .invalid("Cookie not found")
+    return decrypt_cookie(raw, key, name) !>
+}
+
+/// Reads and decrypts encrypted cookie `name` (with `name` as AAD) from a zero-copy `http.RequestView`.
++ fn get_encrypted_cookie_view(req: &http.RequestView, name: local &[u8], key: local &[u8]) String !CookieError {
+    let raw = req.cookie_view(name) ! throw .invalid("Cookie not found")
     return decrypt_cookie(raw, key, name) !>
 }
