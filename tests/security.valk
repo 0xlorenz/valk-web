@@ -29,10 +29,10 @@ test "CORS HTTP: exact origin list, credentials, preflight, and Vary merging" {
         headers: http.Headers { "Origin" => "https://app.example.com" }
     }) !!
     assert(r_ok.status == 200)
-    assert((r_ok.headers.get("access-control-allow-origin") !? "") == "https://app.example.com")
-    assert((r_ok.headers.get("access-control-allow-credentials") !? "") == "true")
-    assert((r_ok.headers.get("access-control-expose-headers") !? "") == "X-Request-Id")
-    let vary = r_ok.headers.get("vary") !? ""
+    assert((r_ok.headers.get("access-control-allow-origin") ! "") == "https://app.example.com")
+    assert((r_ok.headers.get("access-control-allow-credentials") ! "") == "true")
+    assert((r_ok.headers.get("access-control-expose-headers") ! "") == "X-Request-Id")
+    let vary = r_ok.headers.get("vary") ! ""
     assert(vary.contains("Accept-Encoding") && vary.contains("Origin"))
 
     // 2. Disallowed origin gets no ACAO header
@@ -41,7 +41,7 @@ test "CORS HTTP: exact origin list, credentials, preflight, and Vary merging" {
     }) !!
     assert(r_bad.status == 200)
     assert(!r_bad.headers.has("access-control-allow-origin"))
-    assert((r_bad.headers.get("vary") !? "").contains("Origin"))
+    assert((r_bad.headers.get("vary") ! "").contains("Origin"))
 
     // 3. Preflight OPTIONS for allowed origin and method
     let r_pre = http.request("OPTIONS", base + "/api", http.Options {
@@ -52,12 +52,12 @@ test "CORS HTTP: exact origin list, credentials, preflight, and Vary merging" {
         }
     }) !!
     assert(r_pre.status == 204)
-    assert((r_pre.headers.get("access-control-allow-origin") !? "") == "https://admin.example.com")
-    assert((r_pre.headers.get("access-control-allow-methods") !? "") == "GET, POST, DELETE")
-    assert((r_pre.headers.get("access-control-allow-headers") !? "") == "Content-Type, Authorization")
-    assert((r_pre.headers.get("access-control-allow-credentials") !? "") == "true")
-    assert((r_pre.headers.get("access-control-max-age") !? "") == "600")
-    assert((r_pre.headers.get("vary") !? "").contains("Origin"))
+    assert((r_pre.headers.get("access-control-allow-origin") ! "") == "https://admin.example.com")
+    assert((r_pre.headers.get("access-control-allow-methods") ! "") == "GET, POST, DELETE")
+    assert((r_pre.headers.get("access-control-allow-headers") ! "") == "Content-Type, Authorization")
+    assert((r_pre.headers.get("access-control-allow-credentials") ! "") == "true")
+    assert((r_pre.headers.get("access-control-max-age") ! "") == "600")
+    assert((r_pre.headers.get("vary") ! "").contains("Origin"))
 
     // 4. Preflight OPTIONS for disallowed method returns 204 without ACAO
     let r_pre_bad_method = http.request("OPTIONS", base + "/api", http.Options {
@@ -86,8 +86,8 @@ test "CORS HTTP: wildcard and custom predicate origin matching" {
     let r_star = http.get("http://127.0.0.1:" + port1 + "/", http.Options {
         headers: http.Headers { "Origin" => "https://any.site" }
     }) !!
-    assert((r_star.headers.get("access-control-allow-origin") !? "") == "*")
-    assert((r_star.headers.get("vary") !? "").contains("Origin"))
+    assert((r_star.headers.get("access-control-allow-origin") ! "") == "*")
+    assert((r_star.headers.get("vary") ! "").contains("Origin"))
 
     // Empty allowed_headers echoes Access-Control-Request-Headers on preflight
     let r_echo = http.request("OPTIONS", "http://127.0.0.1:" + port1 + "/", http.Options {
@@ -98,7 +98,7 @@ test "CORS HTTP: wildcard and custom predicate origin matching" {
         }
     }) !!
     assert(r_echo.status == 204)
-    assert((r_echo.headers.get("access-control-allow-headers") !? "") == "X-Custom-Header")
+    assert((r_echo.headers.get("access-control-allow-headers") ! "") == "X-Custom-Header")
 
     s1.shutdown()
     await run1 !!
@@ -120,7 +120,7 @@ test "CORS HTTP: wildcard and custom predicate origin matching" {
     let r_match = http.get("http://127.0.0.1:" + port2 + "/", http.Options {
         headers: http.Headers { "Origin" => "https://api.trusted.dev" }
     }) !!
-    assert((r_match.headers.get("access-control-allow-origin") !? "") == "https://api.trusted.dev")
+    assert((r_match.headers.get("access-control-allow-origin") ! "") == "https://api.trusted.dev")
 
     let r_nomatch = http.get("http://127.0.0.1:" + port2 + "/", http.Options {
         headers: http.Headers { "Origin" => "https://untrusted.org" }
@@ -152,17 +152,17 @@ test "SecurityHeaders HTTP: defaults, custom CSP/Permissions-Policy, and route o
 
     let base = "http://127.0.0.1:" + port
     let r1 = http.get(base + "/") !!
-    assert((r1.headers.get("x-content-type-options") !? "") == "nosniff")
-    assert((r1.headers.get("x-frame-options") !? "") == "DENY")
-    assert((r1.headers.get("referrer-policy") !? "") == "strict-origin-when-cross-origin")
-    assert((r1.headers.get("strict-transport-security") !? "") == "max-age=31536000; includeSubDomains")
-    assert((r1.headers.get("content-security-policy") !? "") == "default-src 'self'")
-    assert((r1.headers.get("permissions-policy") !? "") == "camera=(), microphone=()")
+    assert((r1.headers.get("x-content-type-options") ! "") == "nosniff")
+    assert((r1.headers.get("x-frame-options") ! "") == "DENY")
+    assert((r1.headers.get("referrer-policy") ! "") == "strict-origin-when-cross-origin")
+    assert((r1.headers.get("strict-transport-security") ! "") == "max-age=31536000; includeSubDomains")
+    assert((r1.headers.get("content-security-policy") ! "") == "default-src 'self'")
+    assert((r1.headers.get("permissions-policy") ! "") == "camera=(), microphone=()")
 
     // Handler override is preserved
     let r2 = http.get(base + "/embed") !!
-    assert((r2.headers.get("x-frame-options") !? "") == "SAMEORIGIN")
-    assert((r2.headers.get("x-content-type-options") !? "") == "nosniff")
+    assert((r2.headers.get("x-frame-options") ! "") == "SAMEORIGIN")
+    assert((r2.headers.get("x-content-type-options") ! "") == "nosniff")
 
     server.shutdown()
     await running !!
@@ -193,14 +193,14 @@ test "CORS & SecurityHeaders HTTP: wildcard with credentials echoes origin, empt
     assert(!r_no_origin.headers.has("access-control-allow-origin"))
     assert(!r_no_origin.headers.has("strict-transport-security"))
     assert(!r_no_origin.headers.has("x-frame-options"))
-    assert((r_no_origin.headers.get("cross-origin-opener-policy") !? "") == "same-origin")
+    assert((r_no_origin.headers.get("cross-origin-opener-policy") ! "") == "same-origin")
 
     // With Origin + wildcard + credentials, exact Origin is echoed (not "*")
     let r_cred = http.get(base + "/", http.Options {
         headers: http.Headers { "Origin" => "https://client.example" }
     }) !!
-    assert((r_cred.headers.get("access-control-allow-origin") !? "") == "https://client.example")
-    assert((r_cred.headers.get("access-control-allow-credentials") !? "") == "true")
+    assert((r_cred.headers.get("access-control-allow-origin") ! "") == "https://client.example")
+    assert((r_cred.headers.get("access-control-allow-credentials") ! "") == "true")
 
     server.shutdown()
     await running !!
@@ -237,7 +237,7 @@ test "CORS HTTP: Vary: Origin on missing Origin for dynamic policy & preserves m
     let r_with_origin = http.get(base + "/", http.Options {
         headers: http.Headers { "Origin" => "https://app.example.com" }
     }) !!
-    assert((r_with_origin.headers.get("access-control-allow-origin") !? "") == "https://app.example.com")
+    assert((r_with_origin.headers.get("access-control-allow-origin") ! "") == "https://app.example.com")
     let vary2 = r_with_origin.headers.get_all("vary").join(", ")
     assert(vary2.contains("Accept-Encoding") && vary2.contains("Accept-Language") && vary2.contains("Origin"))
 
@@ -260,9 +260,9 @@ test "SecurityHeaders HTTP: CORP, COEP, CSP-Report-Only + html_escape and is_saf
     wait_for_port(port)
 
     let r = http.get("http://127.0.0.1:" + port + "/") !!
-    assert((r.headers.get("content-security-policy-report-only") !? "") == "default-src 'self'; report-uri /csp")
-    assert((r.headers.get("cross-origin-resource-policy") !? "") == "same-origin")
-    assert((r.headers.get("cross-origin-embedder-policy") !? "") == "require-corp")
+    assert((r.headers.get("content-security-policy-report-only") ! "") == "default-src 'self'; report-uri /csp")
+    assert((r.headers.get("cross-origin-resource-policy") ! "") == "same-origin")
+    assert((r.headers.get("cross-origin-embedder-policy") ! "") == "require-corp")
 
     server.shutdown()
     await running !!

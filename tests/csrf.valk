@@ -36,7 +36,7 @@ test "CSRF HTTP: safe methods issue cookie, unsafe methods verify header or form
     let hidden = lines.get(1) !!
     assert(token.bytes > 20)
     assert(hidden == "<input type=\"hidden\" name=\"_csrf\" value=\"" + token + "\">")
-    let csrf_cookie = find_cookie(r_get, "_csrf") ?! panic("expected _csrf cookie")
+    let csrf_cookie = find_cookie(r_get, "_csrf") ?? panic("expected _csrf cookie")
 
     // 2. Subsequent GET reuses the same token
     let r_get2 = client.get(base + "/form") !!
@@ -245,7 +245,7 @@ test "CSRF HTTP: rotation, fallback_secrets, exempt_prefixes, exempt_fn, custom 
         }
     }) !!
     assert(r_fb.status == 200)
-    let rekeyed_c = find_cookie(r_fb, "_csrf") ?! panic("expected re-signed csrf cookie")
+    let rekeyed_c = find_cookie(r_fb, "_csrf") ?? panic("expected re-signed csrf cookie")
     assert(web.verify_cookie(rekeyed_c.value, "csrf-new-secret") !! == legacy_tok)
 
     // 8. Nested csrf_middleware preserves outer token

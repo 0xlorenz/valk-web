@@ -180,7 +180,7 @@ test "Cookies HTTP: signed and encrypted cookies with tamper rejection" {
     let r1 = client.get(base + "/set") !!
     assert(r1.status == 200)
     // Verify encrypted cookie does not contain plaintext
-    let enc_c = find_cookie(r1, "enc") ?! panic("missing enc cookie")
+    let enc_c = find_cookie(r1, "enc") ?? panic("missing enc cookie")
     assert(!enc_c.value.contains("top-secret"))
 
     // Valid round-trip via client cookie jar
@@ -189,7 +189,7 @@ test "Cookies HTTP: signed and encrypted cookies with tamper rejection" {
     assert(r2.body == "alice|top-secret-42")
 
     // Tampered signed cookie rejected
-    let sig_c = find_cookie(r1, "sig") ?! panic("missing sig cookie")
+    let sig_c = find_cookie(r1, "sig") ?? panic("missing sig cookie")
     let bad_hdrs = http.Headers { "Cookie" => "sig=tampered." + sig_c.value + "; enc=" + enc_c.value }
     let r3 = http.get(base + "/read", http.Options { headers: bad_hdrs }) !!
     assert(r3.status == 400 && r3.body == "bad-sig")
@@ -201,7 +201,7 @@ test "Cookies HTTP: signed and encrypted cookies with tamper rejection" {
 
     // Clear cookie sets Max-Age=0
     let r5 = client.get(base + "/clear") !!
-    let cleared = find_cookie(r5, "sig") ?! panic("missing cleared cookie")
+    let cleared = find_cookie(r5, "sig") ?? panic("missing cleared cookie")
     assert((cleared.max_age ?? -1) == 0)
 
     client.close()
@@ -317,14 +317,14 @@ test "Cookies: CookieSigner and CookieCipher high-perf in/into APIs and rotation
 
 test "Cookies: zero-copy find_cookie_view, CookieScanner, each_cookie, max_cookies cap, and CookieOptions" {
     let hdr = "a=1; b=\"two;three\"; c=val=eq; d=4; e=5"
-    let found_c = web.find_cookie_view(hdr, "c") ?! panic("expected c")
+    let found_c = web.find_cookie_view(hdr, "c") ?? panic("expected c")
     assert(found_c.to_string() == "val=eq")
     assert(!isset(web.find_cookie_view(hdr, "missing")))
 
     // Scanner + max_cookies DoS cap
     let scanner = web.CookieScanner.new("k1=v1; k2=v2; k3=v3; k4=v4", 2)
-    let p1 = scanner.next() ?! panic("expected p1")
-    let p2 = scanner.next() ?! panic("expected p2")
+    let p1 = scanner.next() ?? panic("expected p1")
+    let p2 = scanner.next() ?? panic("expected p2")
     assert(p1.name.to_string() == "k1" && p1.value.to_string() == "v1")
     assert(p2.name.to_string() == "k2" && p2.value.to_string() == "v2")
     assert(!isset(scanner.next()))

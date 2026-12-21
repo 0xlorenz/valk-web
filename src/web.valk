@@ -146,14 +146,14 @@ use valk.io
 
 fn extract_client_ip_req(req: http.Request, trusted_hops: uint, client_ip_header: String) String {
     if client_ip_header.bytes > 0 {
-        let hv = req.header(client_ip_header) !? ""
+        let hv = req.header(client_ip_header) ! ""
         let trimmed = trim_ascii_ws(hv)
         if trimmed.length > 0 : return trimmed.to_string()
     }
     if trusted_hops > 0 {
         let all_xff = req.headers().get_all("x-forwarded-for")
         if all_xff.length == 1 {
-            let first = all_xff.get(0) !? ""
+            let first = all_xff.get(0) ! ""
             let found = extract_xff_from_right(first, trusted_hops)
             if found.length > 0 : return found.to_string()
         } else if all_xff.length > 1 {
@@ -166,14 +166,14 @@ fn extract_client_ip_req(req: http.Request, trusted_hops: uint, client_ip_header
 
 fn extract_client_ip_req_view(req: &http.RequestView, trusted_hops: uint, client_ip_header: String) String {
     if client_ip_header.bytes > 0 {
-        let hv = req.header_view(client_ip_header) !? ""
+        let hv = req.header_view(client_ip_header) ! ""
         let trimmed = trim_ascii_ws(hv)
         if trimmed.length > 0 : return trimmed.to_string()
     }
     if trusted_hops > 0 {
         let all_xff = req.headers().get_all("x-forwarded-for")
         if all_xff.length == 1 {
-            let first = all_xff.get(0) !? ""
+            let first = all_xff.get(0) ! ""
             let found = extract_xff_from_right(first, trusted_hops)
             if found.length > 0 : return found.to_string()
         } else if all_xff.length > 1 {
@@ -438,7 +438,7 @@ fn joined_contains_exact(joined: local &[u8], needle: local &[u8]) bool {
     if joined.length == 0 || needle.length == 0 : return false
     let pos: uint = 0
     while pos < joined.length {
-        let end = joined.index_of_byte('\n', pos) !? joined.length
+        let end = joined.index_of_byte('\n', pos) ! joined.length
         let part = joined.view(pos, end - pos)
         if part.length == needle.length && part.equals(needle) : return true
         pos = end + 1
@@ -450,7 +450,7 @@ fn joined_contains_ignore_case(joined: local &[u8], needle: local &[u8]) bool {
     if joined.length == 0 || needle.length == 0 : return false
     let pos: uint = 0
     while pos < joined.length {
-        let end = joined.index_of_byte('\n', pos) !? joined.length
+        let end = joined.index_of_byte('\n', pos) ! joined.length
         let part = joined.view(pos, end - pos)
         if part.length == needle.length && part.equals_ignore_ascii_case(needle) : return true
         pos = end + 1
@@ -462,7 +462,7 @@ fn joined_has_prefix_match(joined: local &[u8], path: local &[u8]) bool {
     if joined.length == 0 || path.length == 0 : return false
     let pos: uint = 0
     while pos < joined.length {
-        let end = joined.index_of_byte('\n', pos) !? joined.length
+        let end = joined.index_of_byte('\n', pos) ! joined.length
         let pfx = joined.view(pos, end - pos)
         if pfx.length > 0 && path.length >= pfx.length && path.starts_with(pfx) {
             if path.length == pfx.length || pfx[pfx.length - 1] == '/' || path[pfx.length] == '/' {

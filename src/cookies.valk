@@ -171,7 +171,7 @@ fn parse_same_site(value: String) http.SameSite {
 }
 
 fn slice_contains_byte(data: local &[u8], target: u8) bool {
-    let idx = data.index_of_byte(target) !? data.length
+    let idx = data.index_of_byte(target) ! data.length
     return idx < data.length
 }
 
@@ -486,10 +486,10 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
     }
 
     fn unseal_any(sealed: local &[u8], aad: local &[u8]) (String, bool) !CookieError @threadsafe {
-        let primary_res = crypto.unseal(sealed, this.primary_key, aad) !? null
+        let primary_res = crypto.unseal(sealed, this.primary_key, aad) ! null
         if isset(primary_res) : return (primary_res, false)
         each this.fallback_keys as fb_key {
-            let res = crypto.unseal(sealed, fb_key, aad) !? null
+            let res = crypto.unseal(sealed, fb_key, aad) ! null
             if isset(res) : return (res, true)
         }
         throw .decrypt("Failed to decrypt or authenticate cookie")
@@ -628,7 +628,7 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
         if k.bytes == 0 : continue
         tried_any = true
         let enc_key = derive_encryption_key(k) ! continue
-        let plain = crypto.unseal(sealed, enc_key, aad) !? null
+        let plain = crypto.unseal(sealed, enc_key, aad) ! null
         if isset(plain) : return plain
     }
     if !tried_any : throw .key("Cookie encryption keys must not be empty")
@@ -675,7 +675,7 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
         let len = this.data.length
         while this.pos < len {
             if this.max_cookies > 0 && this.count >= this.max_cookies : return null
-            let end = this.data.index_of_byte(';', this.pos) !? len
+            let end = this.data.index_of_byte(';', this.pos) ! len
             let seg = trim_ascii_ws(this.data.view(this.pos, end - this.pos))
             this.pos = end < len ? end + 1 : len
             if seg.length == 0 : continue
@@ -696,7 +696,7 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
 + fn each_cookie(header: local &[u8], callback: fn(local &[u8], local &[u8])(bool), max_cookies: uint (DEFAULT_MAX_COOKIES)) {
     let scanner = CookieScanner.new(header, max_cookies)
     while true {
-        let pair = scanner.next() ?! break
+        let pair = scanner.next() ?? break
         if !callback(pair.name, pair.value) : break
     }
 }
@@ -711,7 +711,7 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
     let count: uint = 0
     while pos < len {
         if max_cookies > 0 && count >= max_cookies : return null
-        let end = header.index_of_byte(';', pos) !? len
+        let end = header.index_of_byte(';', pos) ! len
         let seg = trim_ascii_ws(header.view(pos, end - pos))
         pos = end < len ? end + 1 : len
         if seg.length == 0 : continue
@@ -737,7 +737,7 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
     let scanner = CookieScanner.new(header, 0)
     while true {
         if max_cookies > 0 && result.length >= max_cookies : break
-        let pair = scanner.next() ?! break
+        let pair = scanner.next() ?? break
         let key = pair.name.to_string()
         if result.has(key) : continue
         result.set(key, pair.value.to_string())
@@ -777,7 +777,7 @@ fn unquote_cookie_view(value: local &[u8]) local &[u8] {
 + fn clear_cookie_header(headers: http.Headers, name: String, options: ?CookieOptions (null)) {
     let opts = isset(options) ? options.clone() : CookieOptions {}
     opts.max_age = 0
-    opts.expires = time.DateTime.from_unix_seconds(0) !? null
+    opts.expires = time.DateTime.from_unix_seconds(0) ! null
     let formatted = opts.format(name, "")
     if formatted.bytes == 0 : return
     headers.append("Set-Cookie", formatted)

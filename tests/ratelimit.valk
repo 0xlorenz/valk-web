@@ -41,7 +41,7 @@ test "RateLimit HTTP: headers, 429 enforcement, window reset, and custom key_fn"
         max_requests: 2
         window_ms: 150
         key_fn: fn(req: http.Request) String {
-            return req.header("x-api-key") !? req.peer_address.ip()
+            return req.header("x-api-key") ! req.peer_address.ip()
         }
     }))
     let running = co server.start(1)
@@ -53,28 +53,28 @@ test "RateLimit HTTP: headers, 429 enforcement, window reset, and custom key_fn"
 
     let r1 = http.get(base + "/", key_a) !!
     assert(r1.status == 200)
-    assert((r1.headers.get("x-ratelimit-limit") !? "") == "2")
-    assert((r1.headers.get("x-ratelimit-remaining") !? "") == "1")
+    assert((r1.headers.get("x-ratelimit-limit") ! "") == "2")
+    assert((r1.headers.get("x-ratelimit-remaining") ! "") == "1")
 
     let r2 = http.get(base + "/", key_a) !!
     assert(r2.status == 200)
-    assert((r2.headers.get("x-ratelimit-remaining") !? "") == "0")
+    assert((r2.headers.get("x-ratelimit-remaining") ! "") == "0")
 
     let r3 = http.get(base + "/", key_a) !!
     assert(r3.status == 429)
     assert(r3.body == "Too Many Requests")
-    assert((r3.headers.get("x-ratelimit-limit") !? "") == "2")
-    assert((r3.headers.get("x-ratelimit-remaining") !? "") == "0")
-    assert(((r3.headers.get("retry-after") !? "0").to_uint() !? 0) >= 1)
+    assert((r3.headers.get("x-ratelimit-limit") ! "") == "2")
+    assert((r3.headers.get("x-ratelimit-remaining") ! "") == "0")
+    assert(((r3.headers.get("retry-after") ! "0").to_uint() ! 0) >= 1)
 
     // Different key still allowed
     let rb = http.get(base + "/", key_b) !!
-    assert(rb.status == 200 && (rb.headers.get("x-ratelimit-remaining") !? "") == "1")
+    assert(rb.status == 200 && (rb.headers.get("x-ratelimit-remaining") ! "") == "1")
 
     // Wait for window to roll over
     time.sleep_ms(180)
     let r4 = http.get(base + "/", key_a) !!
-    assert(r4.status == 200 && (r4.headers.get("x-ratelimit-remaining") !? "") == "1")
+    assert(r4.status == 200 && (r4.headers.get("x-ratelimit-remaining") ! "") == "1")
 
     server.shutdown()
     await running !!
@@ -115,14 +115,14 @@ test "Middleware chain + Router integration: full web stack" {
     let base_handler: web.Handler = fn(req: http.Request) http.Response {
         let router = http.Router[web.Handler].new()
         router.add("GET", "/hello/@name", fn(r: http.Request) http.Response {
-            let sess = web.session(r) ?! return http.Response.empty(500)
+            let sess = web.session(r) ?? return http.Response.empty(500)
             let name = r.path.range(7, r.path.bytes - 7)
             sess.set("last", name)
             let tok = web.csrf_token(r) ?? ""
             return http.Response.text("hi " + name + " csrf=" + tok)
         })
         router.add("POST", "/echo", fn(r: http.Request) http.Response {
-            let sess = web.session(r) ?! return http.Response.empty(500)
+            let sess = web.session(r) ?? return http.Response.empty(500)
             return http.Response.text((sess.get("last") ?? "none") + ":" + r.body)
         })
 
@@ -150,9 +150,9 @@ test "Middleware chain + Router integration: full web stack" {
     }) !!
     assert(r1.status == 200)
     assert(r1.body.starts_with("hi valk csrf="))
-    assert((r1.headers.get("x-frame-options") !? "") == "DENY")
-    assert((r1.headers.get("access-control-allow-origin") !? "") == "https://web.example.com")
-    assert((r1.headers.get("x-ratelimit-limit") !? "") == "20")
+    assert((r1.headers.get("x-frame-options") ! "") == "DENY")
+    assert((r1.headers.get("access-control-allow-origin") ! "") == "https://web.example.com")
+    assert((r1.headers.get("x-ratelimit-limit") ! "") == "20")
 
     let tok = r1.body.range(13, r1.body.bytes - 13)
     let r2 = client.post(base + "/echo", "ping", http.Options {
@@ -288,7 +288,7 @@ test "RateLimit HTTP: safe XFF trusted_hops anti-spoofing, client_ip_header, rat
     // cost_fn consumes 2 units on /heavy for a different client
     let heavy_ip = http.Options { headers: http.Headers { "X-Forwarded-For" => "198.51.100.9" } }
     let r_heavy = http.get(base + "/heavy", heavy_ip) !!
-    assert(r_heavy.status == 200 && (r_heavy.headers.get("x-ratelimit-remaining") !? "") == "0")
+    assert(r_heavy.status == 200 && (r_heavy.headers.get("x-ratelimit-remaining") ! "") == "0")
     assert((http.get(base + "/", heavy_ip) !!).status == 429)
 
     // Shared limiter can be inspected and reset externally
@@ -344,7 +344,7 @@ class CustomRateLimitStore $atomic is web.RateLimitStore {
     + fn check_n(key: String, cost: uint) web.RateLimitResult @threadsafe {
         let lim = this.limit
         lock this.state as s {
-            let cur = s.counts.get(key) !? 0
+            let cur = s.counts.get(key) ! 0
             if cur + cost <= lim {
                 s.counts.set(key, cur + cost)
                 return web.RateLimitResult { allowed: true, limit: lim, remaining: lim - (cur + cost), retry_after_seconds: 0, reset_unix_seconds: 0 }
@@ -356,7 +356,7 @@ class CustomRateLimitStore $atomic is web.RateLimitStore {
     + fn peek(key: String) web.RateLimitResult @threadsafe {
         let lim = this.limit
         lock this.state as s {
-            let cur = s.counts.get(key) !? 0
+            let cur = s.counts.get(key) ! 0
             let rem = lim >= cur ? lim - cur : 0
             return web.RateLimitResult { allowed: rem > 0, limit: lim, remaining: rem, retry_after_seconds: rem > 0 ? 0 : 5, reset_unix_seconds: 0 }
         }
@@ -383,7 +383,7 @@ test "RateLimit HTTP: custom pluggable RateLimitStore implementation" {
     assert((http.get(base + "/") !!).status == 200)
     assert((http.get(base + "/") !!).status == 200)
     let r3 = http.get(base + "/") !!
-    assert(r3.status == 429 && (r3.headers.get("retry-after") !? "") == "5")
+    assert(r3.status == 429 && (r3.headers.get("retry-after") ! "") == "5")
 
     server.shutdown()
     await running !!

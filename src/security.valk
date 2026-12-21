@@ -47,9 +47,9 @@ use valk.http
     let is_dynamic_origin = allow_credentials || isset(allow_fn) || !has_wildcard
 
     return fn(req: http.Request, next: Handler) http.Response {
-        let origin = req.header("origin") !? ""
+        let origin = req.header("origin") ! ""
         let req_method = (origin.bytes > 0 && req.method.equals_ignore_ascii_case("OPTIONS"))
-            ? (req.header("access-control-request-method") !? "")
+            ? (req.header("access-control-request-method") ! "")
             : ""
 
         if req_method.bytes > 0 {
@@ -68,7 +68,7 @@ use valk.http
             if headers_header.bytes > 0 {
                 res.headers.set("Access-Control-Allow-Headers", headers_header)
             } else {
-                let req_headers = req.header("access-control-request-headers") !? ""
+                let req_headers = req.header("access-control-request-headers") ! ""
                 if req_headers.bytes > 0 : res.headers.set("Access-Control-Allow-Headers", req_headers)
             }
             if allow_credentials : res.headers.set("Access-Control-Allow-Credentials", "true")
@@ -152,8 +152,8 @@ use valk.http
             next(req, res)
             return
         }
-        let origin = req.header_view("origin") !? ""
-        let req_method = origin.length > 0 ? (req.header_view("access-control-request-method") !? "") : ""
+        let origin = req.header_view("origin") ! ""
+        let req_method = origin.length > 0 ? (req.header_view("access-control-request-method") ! "") : ""
         if req_method.length == 0 {
             next(req, res)
             return
@@ -175,7 +175,7 @@ use valk.http
         if headers_header.bytes > 0 {
             hdrs.append("Access-Control-Allow-Headers", headers_header)
         } else {
-            let req_headers = req.header_view("access-control-request-headers") !? ""
+            let req_headers = req.header_view("access-control-request-headers") ! ""
             if req_headers.length > 0 : hdrs.append("Access-Control-Allow-Headers", req_headers.to_string())
         }
         if allow_credentials : hdrs.append("Access-Control-Allow-Credentials", "true")
@@ -220,7 +220,7 @@ fn append_vary_headers(headers: http.Headers, token: String) {
         let pos: uint = 0
         let len = val.bytes
         while pos < len {
-            let end = val.index_of_byte(',', pos) !? len
+            let end = val.index_of_byte(',', pos) ! len
             let seg = trim_ascii_ws(val.view(pos, end - pos))
             if seg.length > 0 {
                 if seg.equals_ignore_ascii_case(token) : return

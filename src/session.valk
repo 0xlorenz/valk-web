@@ -75,8 +75,8 @@ global active_sessions: HashMap[uint, Session] (.new())
 
     /// Returns the value stored under `key`, or `null` when absent.
     + fn get(key: String) ?String {
-        let m = this.data_map ?! return null
-        return m.get(key) !? null
+        let m = this.data_map ?? return null
+        return m.get(key) ! null
     }
 
     /// Stores `value` under `key` and marks the session dirty.
@@ -87,8 +87,8 @@ global active_sessions: HashMap[uint, Session] (.new())
 
     /// Returns the `int` stored under `key`, or `null` when absent or not a valid integer.
     + fn get_int(key: String) ?int {
-        let raw = this.get(key) ?! return null
-        return raw.to_int() !? null
+        let raw = this.get(key) ?? return null
+        return raw.to_int() ! null
     }
 
     /// Stores integer `value` under `key` and marks the session dirty.
@@ -98,7 +98,7 @@ global active_sessions: HashMap[uint, Session] (.new())
 
     /// Returns the `bool` stored under `key` (`"true"`/`"1"` or `"false"`/`"0"`), or `null`.
     + fn get_bool(key: String) ?bool {
-        let raw = this.get(key) ?! return null
+        let raw = this.get(key) ?? return null
         if raw == "true" || raw == "1" : return true
         if raw == "false" || raw == "0" : return false
         return null
@@ -111,9 +111,9 @@ global active_sessions: HashMap[uint, Session] (.new())
 
     /// Decodes a JSON-serialized value of type `T` stored under `key`, or `null` when absent or invalid.
     + fn get_json[T](key: String) ?T {
-        let raw = this.get(key) ?! return null
+        let raw = this.get(key) ?? return null
         let val = json.decode(raw) ! return null
-        return val.to_type[T]() !? null
+        return val.to_type[T]() ! null
     }
 
     /// JSON-encodes `value` under `key` and marks the session dirty.
@@ -123,7 +123,7 @@ global active_sessions: HashMap[uint, Session] (.new())
 
     /// Removes `key` from the session and marks it dirty if the key existed.
     + fn remove(key: String) {
-        let m = this.data_map ?! return
+        let m = this.data_map ?? return
         if m.has(key) {
             m.remove(key)
             this.dirty = true
@@ -132,13 +132,13 @@ global active_sessions: HashMap[uint, Session] (.new())
 
     /// Returns whether `key` exists in the session.
     + fn has(key: String) bool {
-        let m = this.data_map ?! return false
+        let m = this.data_map ?? return false
         return m.has(key)
     }
 
     /// Removes all keys and flash messages from the session and marks it dirty.
     + fn clear() {
-        let m = this.data_map ?! return
+        let m = this.data_map ?? return
         if m.length > 0 {
             m.clear()
             this.dirty = true
@@ -181,15 +181,15 @@ global active_sessions: HashMap[uint, Session] (.new())
 
     /// Reads the flash message stored under `key` without removing it or marking the session dirty.
     + fn peek_flash(key: String) ?String {
-        let m = this.data_map ?! return null
-        return m.get(SESSION_FLASH_PREFIX + key) !? null
+        let m = this.data_map ?? return null
+        return m.get(SESSION_FLASH_PREFIX + key) ! null
     }
 
     /// Reads and immediately removes the flash message stored under `key`.
     ///
     /// Returns `null` when no flash message exists for `key`.
     + fn get_flash(key: String) ?String {
-        let m = this.data_map ?! return null
+        let m = this.data_map ?? return null
         let full_key = SESSION_FLASH_PREFIX + key
         let val = m.get(full_key) ! return null
         m.remove(full_key)
@@ -200,7 +200,7 @@ global active_sessions: HashMap[uint, Session] (.new())
     /// Reads and immediately removes all pending flash messages.
     + fn flashes() Map[String] {
         let result = Map[String].new()
-        let m = this.data_map ?! return result
+        let m = this.data_map ?? return result
         let to_remove = Array[String].new()
         each m as val, k {
             if k.starts_with(SESSION_FLASH_PREFIX) {
@@ -411,13 +411,13 @@ class DecodedCookieSession {
     fn decode_cookie(token: String) ?DecodedCookieSession @threadsafe {
         let raw, used_fallback = this.cipher.decrypt_with_status(token, this.aad) ! return null
         let val = json.decode(raw) ! return null
-        let exp = val.get_int("exp") !? 0
+        let exp = val.get_int("exp") ! 0
         if exp < 0 : return null
         if exp > 0 {
             let now = clamp_uint_to_int(time.unix_ms() / 1000)
             if now >= exp : return null
         }
-        let id = val.get_string("id") !? ""
+        let id = val.get_string("id") ! ""
         if id.bytes == 0 : return null
         let data_map = Map[String].new()
         let obj = val.get_object("data") ! return null
@@ -430,7 +430,7 @@ class DecodedCookieSession {
 
     /// Decrypts `token` and returns its session data map, or `null` if invalid or expired.
     + fn load(id: String) ?Map[String] @threadsafe {
-        let decoded = this.decode_cookie(id) ?! return null
+        let decoded = this.decode_cookie(id) ?? return null
         return decoded.data
     }
 
@@ -474,7 +474,7 @@ class DecodedCookieSession {
 /// Returns the active `Session` attached to `req` by `session_middleware`, or `null` if
 /// `session_middleware` is not active for this request.
 + fn session(req: http.Request) ?Session {
-    return active_sessions.get(request_key(req)) !? null
+    return active_sessions.get(request_key(req)) ! null
 }
 
 /// Creates a middleware that loads, exposes (via `session(req)`), and persists sessions
@@ -486,7 +486,7 @@ class DecodedCookieSession {
     let cookie_name = opts.cookie_name
     let ttl_seconds = opts.ttl_seconds
     let max_lifetime = opts.max_lifetime_seconds
-    let signer: ?CookieSigner = opts.secret.bytes > 0 ? (CookieSigner.new(opts.secret, opts.fallback_secrets) !? null) : null
+    let signer: ?CookieSigner = opts.secret.bytes > 0 ? (CookieSigner.new(opts.secret, opts.fallback_secrets) ! null) : null
     let save_uninitialized = opts.save_uninitialized
     let rolling = opts.rolling
     let on_error = opts.on_error
@@ -503,11 +503,11 @@ class DecodedCookieSession {
     let c_partitioned = opts.cookie.partitioned
 
     return fn(req: http.Request, next: Handler) http.Response {
-        let raw_cookie = req.cookie(cookie_name) !? ""
+        let raw_cookie = req.cookie(cookie_name) ! ""
         let sess = load_session(store, raw_cookie, signer, max_lifetime)
 
         let rkey = request_key(req)
-        let prev_sess = active_sessions.get(rkey) !? null
+        let prev_sess = active_sessions.get(rkey) ! null
         active_sessions.set(rkey, sess)
         defer {
             if isset(prev_sess) : active_sessions.set(rkey, prev_sess)
@@ -519,7 +519,7 @@ class DecodedCookieSession {
         let needs_write = sess.destroyed || sess.dirty || sess.needs_rekey || (rolling && !sess.is_new) || (save_uninitialized && sess.is_new)
         if needs_write {
             let resolved_max_age: ?int = has_c_max_age ? c_max_age_val : (ttl_seconds > 0 ? clamp_uint_to_int(ttl_seconds) : null)
-            let resolved_expires: ?time.DateTime = has_c_expires ? (time.DateTime.from_unix_seconds(c_expires_sec) !? null) : null
+            let resolved_expires: ?time.DateTime = has_c_expires ? (time.DateTime.from_unix_seconds(c_expires_sec) ! null) : null
             let cookie_opts = CookieOptions {
                 path: c_path
                 domain: c_domain
@@ -548,7 +548,7 @@ fn load_session(store: $S, raw_cookie: String, signer: ?CookieSigner, max_lifeti
     if raw_cookie.bytes == 0 : return Session.new()
     #if S.$nonnull.$is_type_of(CookieSessionStore)
     let _ = signer
-    let decoded = store.decode_cookie(raw_cookie) ?! return Session.new()
+    let decoded = store.decode_cookie(raw_cookie) ?? return Session.new()
     if session_exceeded_max_lifetime(decoded.data, max_lifetime) : return Session.new()
     return Session {
         id_value: decoded.id
@@ -565,7 +565,7 @@ fn load_session(store: $S, raw_cookie: String, signer: ?CookieSigner, max_lifeti
         used_fallback = fb
     }
     if sid.bytes == 0 : return Session.new()
-    let loaded = store.load(sid) ?! return Session.new()
+    let loaded = store.load(sid) ?? return Session.new()
     if session_exceeded_max_lifetime(loaded, max_lifetime) {
         store.delete(sid)
         return Session.new()

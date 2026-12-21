@@ -144,9 +144,9 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
 
         if !safe && check_fetch_meta {
             let reason = check_cross_origin_headers(
-                req.header("sec-fetch-site") !? "",
-                req.header("origin") !? "",
-                req.header("host") !? "",
+                req.header("sec-fetch-site") ! "",
+                req.header("origin") ! "",
+                req.header("host") ! "",
                 allowed_origins_joined,
                 false
             )
@@ -158,11 +158,11 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
         let token = ""
         let has_valid_cookie = false
         let used_fallback = false
-        let raw_cookie = req.cookie(cookie_name) !? ""
+        let raw_cookie = req.cookie(cookie_name) ! ""
         if raw_cookie.bytes > 0 {
-            let payload_b64, fb = signer.verify_split(raw_cookie, "") !? ("", false)
+            let payload_b64, fb = signer.verify_split(raw_cookie, "") ! ("", false)
             if payload_b64.length > 0 {
-                let decoded = base64url_decode(payload_b64) !? ""
+                let decoded = base64url_decode(payload_b64) ! ""
                 if decoded.bytes > 0 {
                     token = decoded
                     has_valid_cookie = true
@@ -185,7 +185,7 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
 
         let ctx = CsrfContext { token: token, field_name: field_name, token_bytes: token_bytes }
         let rkey = request_key(req)
-        let prev_ctx = active_csrf.get(rkey) !? null
+        let prev_ctx = active_csrf.get(rkey) ! null
         active_csrf.set(rkey, ctx)
         defer {
             if isset(prev_ctx) : active_csrf.set(rkey, prev_ctx)
@@ -195,7 +195,7 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
         let res = next(req)
         if !has_valid_cookie || used_fallback || ctx.rotated {
             let resolved_max_age: ?int = has_c_max_age ? c_max_age_val : null
-            let resolved_expires: ?time.DateTime = has_c_expires ? (time.DateTime.from_unix_seconds(c_expires_sec) !? null) : null
+            let resolved_expires: ?time.DateTime = has_c_expires ? (time.DateTime.from_unix_seconds(c_expires_sec) ! null) : null
             let cookie_opts = CookieOptions {
                 path: c_path
                 domain: c_domain
@@ -256,9 +256,9 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
         if isset(exempt_fn) && exempt_fn(req) : return next(req)
 
         let reason = check_cross_origin_headers(
-            req.header("sec-fetch-site") !? "",
-            req.header("origin") !? "",
-            req.header("host") !? "",
+            req.header("sec-fetch-site") ! "",
+            req.header("origin") ! "",
+            req.header("host") ! "",
             allowed_origins_joined,
             allow_same_site
         )
@@ -291,9 +291,9 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
             return
         }
         let reason = check_cross_origin_headers(
-            req.header_view("sec-fetch-site") !? "",
-            req.header_view("origin") !? "",
-            req.header_view("host") !? "",
+            req.header_view("sec-fetch-site") ! "",
+            req.header_view("origin") ! "",
+            req.header_view("host") ! "",
             allowed_origins_joined,
             allow_same_site
         )
@@ -356,7 +356,7 @@ fn origin_matches_host(origin: local &[u8], host: local &[u8]) bool {
     }
     if scheme_end >= len : return false
     let rest = origin.view(scheme_end, len - scheme_end)
-    let slash = rest.index_of_byte('/') !? rest.length
+    let slash = rest.index_of_byte('/') ! rest.length
     let authority = rest.view(0, slash)
     return authority.length == host.length && authority.equals_ignore_ascii_case(host)
 }
@@ -378,18 +378,18 @@ fn extract_csrf_token(req: http.Request, headers_joined: String, field_name: Str
         let pos: uint = 0
         let total = headers_joined.bytes
         while pos < total {
-            let end = headers_joined.index_of_byte('\n', pos) !? total
+            let end = headers_joined.index_of_byte('\n', pos) ! total
             if end > pos {
                 let hname = headers_joined.range(pos, end - pos)
-                let val = req.header(hname) !? ""
+                let val = req.header(hname) ! ""
                 if val.bytes > 0 : return val
             }
             pos = end + 1
         }
     }
     if field_name.bytes > 0 {
-        let form = req.form()
-        let val = form.get(field_name) !? ""
+        let form = req.form() ! return ""
+        let val = form.get(field_name) ! ""
         if val.bytes > 0 : return val
     }
     return ""

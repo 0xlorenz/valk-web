@@ -239,7 +239,7 @@ class RateLimiterShard {
                 }
             }
 
-            let bucket = s.buckets.get(key) !? null
+            let bucket = s.buckets.get(key) ! null
             if !isset(bucket) {
                 let reset_unix = sat_add_uint(sat_add_uint(now_unix_ms, window_ms), 999) / 1000
                 if !mutate {

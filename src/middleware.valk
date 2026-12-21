@@ -22,7 +22,7 @@ global active_basic_users: HashMap[uint, String] (.new())
 
 /// Returns the request ID attached to `req` by `request_id_middleware`, or `null` when absent.
 + fn request_id(req: http.Request) ?String {
-    return active_request_ids.get(request_key(req)) !? null
+    return active_request_ids.get(request_key(req)) ! null
 }
 
 /// Creates a middleware that assigns a unique request ID to each request (propagating a safe
@@ -38,7 +38,7 @@ global active_basic_users: HashMap[uint, String] (.new())
     return fn(req: http.Request, next: Handler) http.Response {
         let rid = ""
         if trust_incoming {
-            let incoming = req.header(header_name) !? ""
+            let incoming = req.header(header_name) ! ""
             if is_valid_request_id(incoming, max_len) {
                 rid = incoming
             }
@@ -48,7 +48,7 @@ global active_basic_users: HashMap[uint, String] (.new())
         }
 
         let rkey = request_key(req)
-        let prev = active_request_ids.get(rkey) !? null
+        let prev = active_request_ids.get(rkey) ! null
         active_request_ids.set(rkey, rid)
         defer {
             if isset(prev) : active_request_ids.set(rkey, prev)
@@ -130,7 +130,7 @@ fn is_valid_request_id(value: local &[u8], max_len: uint) bool {
         let ip = trust_proxy
             ? extract_client_ip_req(req, trusted_hops, client_ip_header)
             : req.peer_address.ip()
-        let rid = request_id(req) ?? (res.headers.get("x-request-id") !? "")
+        let rid = request_id(req) ?? (res.headers.get("x-request-id") ! "")
 
         let entry = AccessLogEntry {
             method: req.method
@@ -200,7 +200,7 @@ class BasicUserNode $atomic {
 /// Returns the authenticated HTTP Basic username attached to `req` by `basic_auth_middleware`,
 /// or `null` if unauthenticated or middleware is not active.
 + fn basic_auth_user(req: http.Request) ?String {
-    return active_basic_users.get(request_key(req)) !? null
+    return active_basic_users.get(request_key(req)) ! null
 }
 
 fn build_basic_user_list(users: Map[String]) ?BasicUserNode {
@@ -246,7 +246,7 @@ fn format_www_authenticate(scheme: String, realm: String) String {
     let on_unauthorized = options.on_unauthorized
 
     return fn(req: http.Request, next: Handler) http.Response {
-        let auth = req.header("authorization") !? ""
+        let auth = req.header("authorization") ! ""
         let creds = parse_basic_auth(auth)
         let ok = false
         if isset(creds) {
@@ -260,7 +260,7 @@ fn format_www_authenticate(scheme: String, realm: String) String {
         }
 
         let rkey = request_key(req)
-        let prev = active_basic_users.get(rkey) !? null
+        let prev = active_basic_users.get(rkey) ! null
         active_basic_users.set(rkey, creds.username)
         defer {
             if isset(prev) : active_basic_users.set(rkey, prev)
@@ -277,7 +277,7 @@ fn format_www_authenticate(scheme: String, realm: String) String {
     let verify_fn = options.verify_fn
 
     return fn(req: &http.RequestView, res: http.ResponseWriter, next: http.DirectHandler) {
-        let auth = req.header_view("authorization") !? ""
+        let auth = req.header_view("authorization") ! ""
         let creds = parse_basic_auth(auth)
         let ok = false
         if isset(creds) {
@@ -297,7 +297,7 @@ fn format_www_authenticate(scheme: String, realm: String) String {
 /// Extracts the Bearer token from `Authorization: Bearer <token>` on `req`, or `null` when absent.
 + fn bearer_token(req: http.Request) ?String {
     let auth = req.header("authorization") ! return null
-    let tok = extract_bearer_view(auth) ?! return null
+    let tok = extract_bearer_view(auth) ?? return null
     return tok.to_string()
 }
 

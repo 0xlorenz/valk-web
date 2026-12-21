@@ -61,11 +61,11 @@ test "MemorySessionStore: save, load, isolation, delete, and cleanup" {
     // Mutating original map does not affect stored copy
     data.set("k", "mutated")
 
-    let loaded = store.load("s1") ?! panic("expected session")
+    let loaded = store.load("s1") ?? panic("expected session")
     assert(loaded.get("k") !! == "v")
     // Mutating loaded map does not affect stored copy
     loaded.set("k", "changed")
-    assert((store.load("s1") ?! panic("expected")).get("k") !! == "v")
+    assert((store.load("s1") ?? panic("expected")).get("k") !! == "v")
     assert(store.count() == 1)
 
     store.delete("s1")
@@ -89,7 +89,7 @@ test "CookieSessionStore: encode, load, tamper and wrong-key rejection" {
 
     let store = web.CookieSessionStore.new("stateless-session-key") !!
     let token = store.encode("sid-1", Map[String]{ "user" => "bob" }, 300) !!
-    let loaded = store.load(token) ?! panic("expected decoded session")
+    let loaded = store.load(token) ?? panic("expected decoded session")
     assert(loaded.get("user") !! == "bob")
 
     // Wrong key cannot decode
@@ -111,7 +111,7 @@ test "Session HTTP: MemorySessionStore persistence, flash, regenerate_id, destro
     let store = web.MemorySessionStore.new()
 
     let handler: web.Handler = fn(req: http.Request) http.Response {
-        let sess = web.session(req) ?! return http.Response.text("no-session", 500)
+        let sess = web.session(req) ?? return http.Response.text("no-session", 500)
         if req.path == "/login" {
             sess.set("user", "alice")
             sess.flash("msg", "Welcome!")
@@ -132,10 +132,10 @@ test "Session HTTP: MemorySessionStore persistence, flash, regenerate_id, destro
             return http.Response.text("bye")
         }
         if req.path == "/slow" {
-            let tag = req.query_param("tag") !? ""
+            let tag = req.query_param("tag") ! ""
             sess.set("tag", tag)
             time.sleep_ms(60)
-            let check = (web.session(req) ?! return http.Response.empty(500)).get("tag") ?? ""
+            let check = (web.session(req) ?? return http.Response.empty(500)).get("tag") ?? ""
             return http.Response.text(check)
         }
         return http.Response.empty(404)
@@ -156,7 +156,7 @@ test "Session HTTP: MemorySessionStore persistence, flash, regenerate_id, destro
     // 1. Login sets session data & flash
     let r1 = client.get(base + "/login") !!
     assert(r1.status == 200 && r1.body.starts_with("logged-in:"))
-    let login_cookie = find_cookie(r1, "app_sid") ?! panic("expected session cookie")
+    let login_cookie = find_cookie(r1, "app_sid") ?? panic("expected session cookie")
 
     // 2. First /me reads user and consumes flash
     let r2 = client.get(base + "/me") !!
@@ -168,7 +168,7 @@ test "Session HTTP: MemorySessionStore persistence, flash, regenerate_id, destro
 
     // 4. Regenerate ID rotates cookie and invalidates old session ID
     let r4 = client.get(base + "/rotate") !!
-    let rotated_cookie = find_cookie(r4, "app_sid") ?! panic("expected rotated cookie")
+    let rotated_cookie = find_cookie(r4, "app_sid") ?? panic("expected rotated cookie")
     assert(rotated_cookie.value != login_cookie.value)
     // New cookie preserves session data
     let r5 = client.get(base + "/me") !!
@@ -191,7 +191,7 @@ test "Session HTTP: MemorySessionStore persistence, flash, regenerate_id, destro
     // 7. Destroy clears store and expires cookie
     let r6 = client.get(base + "/logout") !!
     assert(r6.body == "bye")
-    let expired_c = find_cookie(r6, "app_sid") ?! panic("expected clear cookie")
+    let expired_c = find_cookie(r6, "app_sid") ?? panic("expected clear cookie")
     assert((expired_c.max_age ?? -1) == 0)
     let r7 = client.get(base + "/me") !!
     assert(r7.body.starts_with("anon|none|"))
@@ -206,7 +206,7 @@ test "Session HTTP: stateless CookieSessionStore end-to-end" {
     let store = web.CookieSessionStore.new("cookie-store-master-secret") !!
 
     let handler: web.Handler = fn(req: http.Request) http.Response {
-        let sess = web.session(req) ?! return http.Response.empty(500)
+        let sess = web.session(req) ?? return http.Response.empty(500)
         if req.path == "/set" {
             sess.set("user", "carol")
             sess.flash("ok", "done")
@@ -236,7 +236,7 @@ test "Session HTTP: stateless CookieSessionStore end-to-end" {
     let client = http.Client.new()
 
     let r1 = client.get(base + "/set") !!
-    let c = find_cookie(r1, "stateless_sess") ?! panic("expected stateless cookie")
+    let c = find_cookie(r1, "stateless_sess") ?? panic("expected stateless cookie")
     assert(!c.value.contains("carol"))
 
     let r2 = client.get(base + "/get") !!
@@ -310,7 +310,7 @@ test "Session HTTP: custom pluggable SessionStore implementation" {
     let store = CustomSessionStore.new()
 
     let handler: web.Handler = fn(req: http.Request) http.Response {
-        let sess = web.session(req) ?! return http.Response.empty(500)
+        let sess = web.session(req) ?? return http.Response.empty(500)
         if req.path == "/write" {
             sess.set("theme", "dark")
             return http.Response.text("saved")
@@ -342,7 +342,7 @@ test "Session HTTP: untouched new sessions are not saved, unknown IDs are not ad
     let store = web.MemorySessionStore.new()
 
     let handler: web.Handler = fn(req: http.Request) http.Response {
-        let sess = web.session(req) ?! return http.Response.empty(500)
+        let sess = web.session(req) ?? return http.Response.empty(500)
         if req.path == "/init" {
             sess.set("ok", "1")
             return http.Response.text(sess.id)
@@ -371,7 +371,7 @@ test "Session HTTP: untouched new sessions are not saved, unknown IDs are not ad
         headers: http.Headers { "Cookie" => "sid=attacker-chosen-id" }
     }) !!
     assert(r_fix.body != "attacker-chosen-id")
-    let issued = find_cookie(r_fix, "sid") ?! panic("expected issued sid cookie")
+    let issued = find_cookie(r_fix, "sid") ?? panic("expected issued sid cookie")
     assert(issued.value == r_fix.body)
 
     // Rolling option refreshes Set-Cookie even on read-only request
@@ -399,7 +399,7 @@ test "Session: typed helpers, peek_flash, bounded MemorySessionStore, overflow s
     assert((sess.get_int("age") ?? 0) == 42)
     assert((sess.get_bool("admin") ?? false) == true)
     assert((sess.get_bool("muted") ?? true) == false)
-    let profile = sess.get_json[SessionUserPayload]("profile") ?! panic("expected profile")
+    let profile = sess.get_json[SessionUserPayload]("profile") ?? panic("expected profile")
     assert(profile.name == "alice" && profile.level == 7)
     assert(!isset(sess.get_int("missing")))
 
@@ -429,7 +429,7 @@ test "Session: typed helpers, peek_flash, bounded MemorySessionStore, overflow s
     let cs_old = web.CookieSessionStore.new("cookie-key-v1", null, "custom-aad") !!
     let cs_new = web.CookieSessionStore.new("cookie-key-v2", .{ "cookie-key-v1" }, "custom-aad") !!
     let tok_old = cs_old.encode("sid-rot", Map[String]{ "u" => "alice" }, 300) !!
-    let dec_rot = cs_new.load(tok_old) ?! panic("expected rotation decode")
+    let dec_rot = cs_new.load(tok_old) ?? panic("expected rotation decode")
     assert(dec_rot.get("u") !! == "alice")
 
     // Wrong AAD cannot decode
@@ -464,7 +464,7 @@ test "Session HTTP: save_uninitialized, secret rotation, max_lifetime_seconds, n
     let old_cookie = web.sign_cookie(old_sid, "old-sess-secret") !!
 
     let handler: web.Handler = fn(req: http.Request) http.Response {
-        let sess = web.session(req) ?! return http.Response.empty(500)
+        let sess = web.session(req) ?? return http.Response.empty(500)
         if req.path == "/init" {
             return http.Response.text("id=" + sess.id)
         }
@@ -488,7 +488,7 @@ test "Session HTTP: save_uninitialized, secret rotation, max_lifetime_seconds, n
     // 1. save_uninitialized saves untouched session and sets browser-session cookie (ttl_seconds: 0 -> no Max-Age)
     let r1 = http.get(base + "/init") !!
     assert(r1.status == 200)
-    let c1 = find_cookie(r1, "rot_sid") ?! panic("expected uninitialized cookie")
+    let c1 = find_cookie(r1, "rot_sid") ?? panic("expected uninitialized cookie")
     assert(!isset(c1.max_age))
 
     // 2. Old-secret cookie is accepted and automatically re-signed with new secret!
@@ -496,7 +496,7 @@ test "Session HTTP: save_uninitialized, secret rotation, max_lifetime_seconds, n
         headers: http.Headers { "Cookie" => "rot_sid=" + old_cookie }
     }) !!
     assert(r2.body == "user=bob")
-    let rekeyed = find_cookie(r2, "rot_sid") ?! panic("expected re-signed cookie")
+    let rekeyed = find_cookie(r2, "rot_sid") ?? panic("expected re-signed cookie")
     assert(rekeyed.value != old_cookie)
     assert(web.verify_cookie(rekeyed.value, "new-sess-secret") !! == old_sid)
 
@@ -512,18 +512,18 @@ test "Session HTTP: save_uninitialized, secret rotation, max_lifetime_seconds, n
         cookie_name: "inner_sid"
         cookie: web.CookieOptions { secure: false }
     }), fn(req: http.Request) http.Response {
-        let s = web.session(req) ?! return http.Response.empty(500)
+        let s = web.session(req) ?? return http.Response.empty(500)
         s.set("scope", "inner")
         return http.Response.text("inner-ok")
     })
 
     let outer_handler: web.Handler = fn(req: http.Request) http.Response {
-        let outer = web.session(req) ?! return http.Response.empty(500)
+        let outer = web.session(req) ?? return http.Response.empty(500)
         if req.path == "/nested" {
             outer.set("scope", "outer")
             let _ = inner_handler(req)
             // Outer session must STILL be active on req after inner_handler returns!
-            let still_outer = web.session(req) ?! return http.Response.text("clobbered", 500)
+            let still_outer = web.session(req) ?? return http.Response.text("clobbered", 500)
             return http.Response.text(still_outer.get("scope") ?? "missing")
         }
         if req.path == "/start" {
@@ -587,7 +587,7 @@ test "Session HTTP: CookieSessionStore rolling, regenerate_id, and on_error on o
     let errs = SessionErrorBox.new()
 
     let handler: web.Handler = fn(req: http.Request) http.Response {
-        let sess = web.session(req) ?! return http.Response.empty(500)
+        let sess = web.session(req) ?? return http.Response.empty(500)
         if req.path == "/init" {
             sess.set("user", "dana")
             return http.Response.text(sess.id)
