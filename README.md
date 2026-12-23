@@ -143,3 +143,7 @@ Generated API docs live in [docs/api.md](docs/api.md) and [docs/api-full.md](doc
 ## Development
 
 `make test` runs the test suite, `make lint` checks sources with `--deny-warnings`, `make example` runs the example, and `make docs` regenerates the API documentation.
+
+## License
+
+[MIT](LICENSE).
