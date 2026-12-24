@@ -1,0 +1,299 @@
+use valk.http
+
+// RFC 9110 content negotiation for Accept, Accept-Language, and Accept-Encoding.
+// Quality values (q=0.000..1.000) are parsed into integers 0..1000 with zero allocations.
+
+/// Negotiates the best media type from `offered` against an RFC 9110 `Accept` header value.
+///
+/// Returns `null` when `offered` is empty or no offered media type is acceptable (`q == 0`).
+/// When `accept_header` is empty, returns the first offered media type.
++ fn negotiate_media_type(accept_header: local &[u8], offered: Array[String]) ?String {
+    if offered.length == 0 : return null
+    let hdr = trim_ascii_ws(accept_header)
+    if hdr.length == 0 : return offered.get(0) ! null
+
+    let best: ?String = null
+    let best_q: int = 0
+    let best_spec: int = -1
+
+    each offered as cand {
+        let q, spec = score_media_type(hdr, cand)
+        if q > 0 && (q > best_q || (q == best_q && spec > best_spec)) {
+            best = cand
+            best_q = q
+            best_spec = spec
+        }
+    }
+    return best
+}
+
+/// Negotiates the best media type from `offered` against `req`'s `Accept` header.
++ fn accepts(req: http.Request, offered: Array[String]) ?String {
+    let hdr = req.header("accept") ! ""
+    return negotiate_media_type(hdr, offered)
+}
+
+/// Zero-copy-header variant of `accepts` for `http.RequestView`.
++ fn accepts_view(req: &http.RequestView, offered: Array[String]) ?String {
+    let hdr = req.header_view("accept") ! ""
+    return negotiate_media_type(hdr, offered)
+}
+
+/// Negotiates the best BCP 47 language tag from `offered` against an `Accept-Language` header.
+///
+/// Supports exact matches (`en-US`), prefix matches (`en` <-> `en-US`), wildcard `*`, and
+/// explicit `q=0` exclusions. When `accept_lang_header` is empty, returns the first offered tag.
++ fn negotiate_language(accept_lang_header: local &[u8], offered: Array[String]) ?String {
+    if offered.length == 0 : return null
+    let hdr = trim_ascii_ws(accept_lang_header)
+    if hdr.length == 0 : return offered.get(0) ! null
+
+    let best: ?String = null
+    let best_q: int = 0
+    let best_spec: int = -1
+
+    each offered as cand {
+        let q, spec = score_language(hdr, cand)
+        if q > 0 && (q > best_q || (q == best_q && spec > best_spec)) {
+            best = cand
+            best_q = q
+            best_spec = spec
+        }
+    }
+    return best
+}
+
+/// Negotiates the best language tag from `offered` against `req`'s `Accept-Language` header.
++ fn accepts_language(req: http.Request, offered: Array[String]) ?String {
+    let hdr = req.header("accept-language") ! ""
+    return negotiate_language(hdr, offered)
+}
+
+/// Zero-copy-header variant of `accepts_language` for `http.RequestView`.
++ fn accepts_language_view(req: &http.RequestView, offered: Array[String]) ?String {
+    let hdr = req.header_view("accept-language") ! ""
+    return negotiate_language(hdr, offered)
+}
+
+/// Negotiates the best content coding from `offered` (e.g. `.{ "zstd", "gzip", "deflate" }`)
+/// against an RFC 9110 `Accept-Encoding` header.
+///
+/// Honors explicit `q=0` exclusions, `*` wildcards, and implicit `"identity"` acceptance
+/// when `"identity"` is in `offered` and not excluded.
++ fn negotiate_encoding(accept_enc_header: local &[u8], offered: Array[String]) ?String {
+    if offered.length == 0 : return null
+    let hdr = trim_ascii_ws(accept_enc_header)
+    if hdr.length == 0 {
+        each offered as cand {
+            if cand.equals_ignore_ascii_case("identity") : return cand
+        }
+        return null
+    }
+
+    let best: ?String = null
+    let best_q: int = 0
+    let best_spec: int = -1
+
+    each offered as cand {
+        let q, spec = score_encoding(hdr, cand)
+        if q > 0 && (q > best_q || (q == best_q && spec > best_spec)) {
+            best = cand
+            best_q = q
+            best_spec = spec
+        }
+    }
+    return best
+}
+
+/// Negotiates the best content coding from `offered` against `req`'s `Accept-Encoding` header.
++ fn accepts_encoding(req: http.Request, offered: Array[String]) ?String {
+    let hdr = req.header("accept-encoding") ! ""
+    return negotiate_encoding(hdr, offered)
+}
+
+/// Zero-copy-header variant of `accepts_encoding` for `http.RequestView`.
++ fn accepts_encoding_view(req: &http.RequestView, offered: Array[String]) ?String {
+    let hdr = req.header_view("accept-encoding") ! ""
+    return negotiate_encoding(hdr, offered)
+}
+
+// Parses a q-value like "1", "1.000", "0.8", "0.25", "0" into 0..1000; returns -1 if invalid.
+fn parse_qvalue(raw: local &[u8]) int {
+    let s = trim_ascii_ws(raw)
+    if s.length == 0 || s.length > 5 : return -1
+    let first = s[0]
+    if first != '0' && first != '1' : return -1
+    if s.length == 1 : return first == '1' ? 1000 : 0
+    if s[1] != '.' : return -1
+    if first == '1' {
+        let i: uint = 2
+        while i < s.length {
+            if s[i] != '0' : return -1
+            i++
+        }
+        return 1000
+    }
+    let val: int = 0
+    let mult: int = 100
+    let i: uint = 2
+    while i < s.length {
+        let ch = s[i]
+        if ch < '0' || ch > '9' : return -1
+        val += (ch - '0').to(int) * mult
+        mult /= 10
+        i++
+    }
+    return val
+}
+
+// Extracts `(base_token, q_value, non_q_param_count)` from a single comma-separated item.
+fn parse_weighted_item(item: local &[u8]) (local &[u8], int, int) {
+    let semi = item.index_of_byte(';') ! item.length
+    let token = trim_ascii_ws(item.view(0, semi))
+    let q: int = 1000
+    let params: int = 0
+    let pos = semi
+    while pos < item.length {
+        pos++ // skip ';'
+        let next_semi = item.index_of_byte(';', pos) ! item.length
+        let seg = trim_ascii_ws(item.view(pos, next_semi - pos))
+        if seg.length > 0 {
+            let eq = seg.index_of_byte('=') ! seg.length
+            if eq < seg.length {
+                let k = trim_ascii_ws(seg.view(0, eq))
+                let v = trim_ascii_ws(seg.view(eq + 1, seg.length - eq - 1))
+                if k.length == 1 && (k[0] == 'q' || k[0] == 'Q') {
+                    let parsed = parse_qvalue(v)
+                    if parsed >= 0 : q = parsed
+                    else : return ("", -1, 0)
+                    // RFC 9110: parameters after q are accept-ext, not media-type params
+                    break
+                } else {
+                    params++
+                }
+            }
+        }
+        pos = next_semi
+    }
+    return (token, q, params)
+}
+
+fn score_media_type(header: local &[u8], offered: local &[u8]) (int, int) {
+    let off_base_end = offered.index_of_byte(';') ! offered.length
+    let off_type_full = trim_ascii_ws(offered.view(0, off_base_end))
+    let off_slash = off_type_full.index_of_byte('/') ! return (0, -1)
+    let off_type = trim_ascii_ws(off_type_full.view(0, off_slash))
+    let off_sub = trim_ascii_ws(off_type_full.view(off_slash + 1, off_type_full.length - off_slash - 1))
+    if off_type.length == 0 || off_sub.length == 0 : return (0, -1)
+
+    let best_spec: int = -1
+    let best_q: int = 0
+
+    let pos: uint = 0
+    let len = header.length
+    while pos < len {
+        let end = header.index_of_byte(',', pos) ! len
+        let item = trim_ascii_ws(header.view(pos, end - pos))
+        pos = end < len ? end + 1 : len
+        if item.length == 0 : continue
+
+        let range, q, param_count = parse_weighted_item(item)
+        if q < 0 || range.length == 0 : continue
+        let slash = range.index_of_byte('/') ! continue
+        let r_type = trim_ascii_ws(range.view(0, slash))
+        let r_sub = trim_ascii_ws(range.view(slash + 1, range.length - slash - 1))
+        if r_type.length == 0 || r_sub.length == 0 : continue
+
+        let spec: int = -1
+        if r_type.equals("*") && r_sub.equals("*") {
+            spec = 1
+        } else if r_type.equals_ignore_ascii_case(off_type) && r_sub.equals("*") {
+            spec = 2
+        } else if r_type.equals_ignore_ascii_case(off_type) && r_sub.equals_ignore_ascii_case(off_sub) {
+            spec = 3 + param_count
+        }
+        if spec < 0 : continue
+        if spec > best_spec || (spec == best_spec && q > best_q) {
+            best_spec = spec
+            best_q = q
+        }
+    }
+    return (best_q, best_spec)
+}
+
+fn score_language(header: local &[u8], offered: local &[u8]) (int, int) {
+    let off = trim_ascii_ws(offered)
+    if off.length == 0 : return (0, -1)
+
+    let best_spec: int = -1
+    let best_q: int = 0
+
+    let pos: uint = 0
+    let len = header.length
+    while pos < len {
+        let end = header.index_of_byte(',', pos) ! len
+        let item = trim_ascii_ws(header.view(pos, end - pos))
+        pos = end < len ? end + 1 : len
+        if item.length == 0 : continue
+
+        let range, q, _ = parse_weighted_item(item)
+        if q < 0 || range.length == 0 : continue
+
+        let spec: int = -1
+        if range.equals("*") {
+            spec = 1
+        } else if range.equals_ignore_ascii_case(off) {
+            spec = 4
+        } else if off.length > range.length && off[range.length] == '-' && off.view(0, range.length).equals_ignore_ascii_case(range) {
+            // Client asked for "en", server offers "en-US"
+            spec = 3
+        } else if range.length > off.length && range[off.length] == '-' && range.view(0, off.length).equals_ignore_ascii_case(off) {
+            // Client asked for "en-US", server offers "en"
+            spec = 2
+        }
+        if spec < 0 : continue
+        if spec > best_spec || (spec == best_spec && q > best_q) {
+            best_spec = spec
+            best_q = q
+        }
+    }
+    return (best_q, best_spec)
+}
+
+fn score_encoding(header: local &[u8], offered: local &[u8]) (int, int) {
+    let off = trim_ascii_ws(offered)
+    if off.length == 0 : return (0, -1)
+
+    let best_spec: int = -1
+    let best_q: int = 0
+
+    let pos: uint = 0
+    let len = header.length
+    while pos < len {
+        let end = header.index_of_byte(',', pos) ! len
+        let item = trim_ascii_ws(header.view(pos, end - pos))
+        pos = end < len ? end + 1 : len
+        if item.length == 0 : continue
+
+        let coding, q, _ = parse_weighted_item(item)
+        if q < 0 || coding.length == 0 : continue
+
+        let spec: int = -1
+        if coding.equals("*") {
+            spec = 1
+        } else if coding.equals_ignore_ascii_case(off) {
+            spec = 2
+        }
+        if spec < 0 : continue
+        if spec > best_spec || (spec == best_spec && q > best_q) {
+            best_spec = spec
+            best_q = q
+        }
+    }
+
+    // RFC 9110 §12.5.3: identity is acceptable unless explicitly excluded (identity;q=0 or *;q=0)
+    if best_spec < 0 && off.equals_ignore_ascii_case("identity") {
+        return (1, 0)
+    }
+    return (best_q, best_spec)
+}

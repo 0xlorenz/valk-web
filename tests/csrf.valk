@@ -326,3 +326,98 @@ test "CSRF HTTP: cross_origin_protection_middleware (Fetch Metadata & Origin vs 
     server.shutdown()
     await running !!
 }
+
+test "CSRF HTTP: CsrfMode.synchronizer with Session, csrf_meta_tag, and token rotation" {
+    let port: u16 = 19856
+    let store = web.MemorySessionStore.new()
+
+    let handler: web.Handler = fn(req: http.Request) http.Response {
+        if req.path == "/token" {
+            let tok = web.csrf_token(req) ?? ""
+            let meta = web.csrf_meta_tag(req)
+            let bb = ByteBuffer.new(64)
+            let n = web.csrf_meta_tag_into(req, bb, "x-csrf") ! 0
+            assert(n > 0 && bb.into_string().contains("name=\"x-csrf\""))
+            return http.Response.text(tok + "\n" + meta)
+        }
+        if req.path == "/rotate" {
+            let fresh = web.rotate_csrf_token(req) ?? ""
+            return http.Response.text(fresh)
+        }
+        return http.Response.text("ok")
+    }
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        cookie_name: "sync_sess"
+        secret: "sync-sess-secret"
+        cookie: web.CookieOptions { secure: false }
+    }))
+    server.add_middleware(web.csrf_middleware(web.CsrfOptions {
+        mode: web.CsrfMode.synchronizer
+        session_key: "_my_csrf"
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    // GET generates synchronizer token in session (no separate _csrf cookie issued)
+    let r1 = client.get(base + "/token") !!
+    assert(r1.status == 200)
+    assert(isset(find_cookie(r1, "sync_sess")))
+    assert(!isset(find_cookie(r1, "_csrf")))
+    let lines = r1.body.split("\n")
+    let tok1 = lines.get(0) !!
+    let meta = lines.get(1) !!
+    assert(tok1.bytes >= 32)
+    assert(meta == "<meta name=\"csrf-token\" content=\"" + tok1 + "\">")
+
+    // POST without token rejected
+    assert((client.post(base + "/submit", "") !!).status == 403)
+
+    // POST with valid token in header succeeds
+    let r_ok = client.post(base + "/submit", "", http.Options {
+        headers: http.Headers { "X-CSRF-Token" => tok1 }
+    }) !!
+    assert(r_ok.status == 200 && r_ok.body == "ok")
+
+    // Rotate updates session token; old token fails, new token succeeds
+    let r_rot = client.post(base + "/rotate", "", http.Options {
+        headers: http.Headers { "X-CSRF-Token" => tok1 }
+    }) !!
+    assert(r_rot.status == 200)
+    let tok2 = r_rot.body
+    assert(tok2.bytes >= 32 && tok2 != tok1)
+
+    let r_old = client.post(base + "/submit", "", http.Options {
+        headers: http.Headers { "X-CSRF-Token" => tok1 }
+    }) !!
+    assert(r_old.status == 403)
+
+    let r_new = client.post(base + "/submit", "_csrf=" + tok2, http.Options {
+        headers: http.Headers { "Content-Type" => "application/x-www-form-urlencoded" }
+    }) !!
+    assert(r_new.status == 200)
+
+    client.close()
+    server.shutdown()
+    await running !!
+
+    // Fail-closed when session_middleware is missing in synchronizer mode
+    let port2: u16 = 19857
+    let s2 = http.Server.new("127.0.0.1", port2, fn(req: http.Request) http.Response {
+        let _ = req
+        return http.Response.text("should-not-run")
+    })
+    s2.add_middleware(web.csrf_middleware(web.CsrfOptions {
+        mode: web.CsrfMode.synchronizer
+    }))
+    let run2 = co s2.start(1)
+    wait_for_port(port2)
+    let r_fail = http.get("http://127.0.0.1:" + port2 + "/") !!
+    assert(r_fail.status == 403)
+    s2.shutdown()
+    await run2 !!
+}

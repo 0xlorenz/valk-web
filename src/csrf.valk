@@ -13,9 +13,21 @@ class CsrfContext {
 // Thread-local map of in-flight request pointer -> active CSRF context
 global active_csrf: HashMap[uint, CsrfContext] (.new())
 
+/// CSRF token storage strategy used by `csrf_middleware`.
++ enum CsrfMode {
+    /// Signed double-submit cookie (stateless, no session required; default).
+    double_submit
+    /// Synchronizer token stored inside the active `Session` (requires `session_middleware` to run before `csrf_middleware`).
+    synchronizer
+}
+
 /// Configuration for `csrf_middleware`.
 + class CsrfOptions {
-    /// HMAC secret used to sign the CSRF cookie.
+    /// CSRF protection mode (`double_submit` or `synchronizer`); defaults to `double_submit`.
+    + mode: CsrfMode (CsrfMode.double_submit)
+    /// Session key used to store the token in `CsrfMode.synchronizer`; defaults to `"_csrf_token"`.
+    + session_key: String ("_csrf_token")
+    /// HMAC secret used to sign the CSRF cookie (ignored in `CsrfMode.synchronizer`).
     ///
     /// Leave empty to generate a random per-process secret; set an explicit secret when
     /// running multiple server instances behind a load balancer.
@@ -98,6 +110,33 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
     return written
 }
 
+/// Returns an HTML `<meta>` tag carrying the request's CSRF token for JavaScript/HTMX/SPA clients:
+/// `<meta name="csrf-token" content="...">`.
+///
+/// Returns an empty string when `csrf_middleware` is not active for `req`.
++ fn csrf_meta_tag(req: http.Request, name: String ("csrf-token")) String {
+    let ctx = active_csrf.get(request_key(req)) ! return ""
+    let buf = ByteBuffer.new(36 + name.bytes + ctx.token.bytes)
+    csrf_meta_tag_into(req, buf, name) ! return ""
+    return buf.into_string()
+}
+
+/// Writes the HTML `<meta>` tag carrying the request's CSRF token directly to `out`,
+/// returning the bytes written (0 when `csrf_middleware` is not active for `req`).
++ fn csrf_meta_tag_into(req: http.Request, out: io.Writer, name: local &[u8] ("csrf-token")) uint !io.IoError {
+    let ctx = active_csrf.get(request_key(req)) ! return 0
+    let written: uint = 0
+    io.write_all(out, "<meta name=\"") !>
+    written += 12
+    written += html_escape_into(name, out) !>
+    io.write_all(out, "\" content=\"") !>
+    written += 11
+    written += html_escape_into(ctx.token, out) !>
+    io.write_all(out, "\">") !>
+    written += 2
+    return written
+}
+
 /// Creates a signed double-submit cookie CSRF protection middleware.
 ///
 /// Safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`) pass through and ensure a signed CSRF
@@ -107,6 +146,8 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
 /// or receive `403 Forbidden`.
 + fn csrf_middleware(options: ?CsrfOptions (null)) Middleware {
     let opts = options ?? CsrfOptions {}
+    let is_sync = opts.mode == CsrfMode.synchronizer
+    let session_key = opts.session_key.bytes > 0 ? opts.session_key : "_csrf_token"
     let secret = opts.secret.bytes > 0 ? opts.secret : crypto.random_bytes(32)
     let signer = CookieSigner.new(secret, opts.fallback_secrets) ! panic("Failed to initialize CSRF signer")
     let cookie_name = opts.cookie_name
@@ -153,6 +194,38 @@ global active_csrf: HashMap[uint, CsrfContext] (.new())
             if reason.bytes > 0 {
                 return csrf_error_response(req, on_error, reason)
             }
+        }
+
+        if is_sync {
+            let sess = session(req) ?? return csrf_error_response(req, on_error, "Forbidden: active session required for CSRF protection")
+            let token = sess.get(session_key) ?? ""
+            if !safe {
+                if token.bytes == 0 {
+                    return csrf_error_response(req, on_error, "Forbidden: missing CSRF session token")
+                }
+                let submitted = extract_csrf_token(req, headers_joined, field_name)
+                if submitted.bytes == 0 || !crypto.constant_time_equals(submitted, token) {
+                    return csrf_error_response(req, on_error, "Forbidden: invalid CSRF token")
+                }
+            } else if token.bytes == 0 {
+                token = random_token(token_bytes)
+                sess.set(session_key, token)
+            }
+
+            let ctx = CsrfContext { token: token, field_name: field_name, token_bytes: token_bytes }
+            let rkey = request_key(req)
+            let prev_ctx = active_csrf.get(rkey) ! null
+            active_csrf.set(rkey, ctx)
+            defer {
+                if isset(prev_ctx) : active_csrf.set(rkey, prev_ctx)
+                else : active_csrf.remove(rkey)
+            }
+
+            let res = next(req)
+            if ctx.rotated && !sess.destroyed {
+                sess.set(session_key, ctx.token)
+            }
+            return res
         }
 
         let token = ""

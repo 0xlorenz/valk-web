@@ -13,6 +13,8 @@ value RATELIMIT_SHARD_COUNT (16)
     fixed_window
     /// Sliding-window counter approximation using O(1) memory per key to smooth boundary bursts.
     sliding_window
+    /// Smooth token bucket refilling at `max_requests / window` with configurable `burst` capacity.
+    token_bucket
 }
 
 /// Configuration for `rate_limit_middleware`, `rate_limit_middleware_with`, and
@@ -26,8 +28,14 @@ value RATELIMIT_SHARD_COUNT (16)
     + window_ms: ?uint (null)
     /// Maximum number of distinct keys tracked in memory (`0` = unlimited); defaults to `DEFAULT_MAX_RATE_LIMIT_ENTRIES`.
     + max_entries: uint (DEFAULT_MAX_RATE_LIMIT_ENTRIES)
-    /// Rate-limiting algorithm (`fixed_window` or `sliding_window`); defaults to `fixed_window`.
+    /// Rate-limiting algorithm (`fixed_window`, `sliding_window`, or `token_bucket`); defaults to `fixed_window`.
     + strategy: RateLimitStrategy (RateLimitStrategy.fixed_window)
+    /// Token-bucket burst capacity (`0` defaults to `max_requests`). Ignored for window strategies.
+    + burst: uint (0)
+    /// Emit legacy `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers; defaults to `true`.
+    + legacy_headers: bool (true)
+    /// Emit IETF draft standard `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` (delta seconds) headers; defaults to `false`.
+    + standard_headers: bool (false)
     /// Optional custom key extractor; defaults to the client's IP address.
     + key_fn: ?atomic fn(http.Request)(String) (null)
     /// When true and no `key_fn` is set, extracts the client IP from `client_ip_header`
@@ -44,6 +52,11 @@ value RATELIMIT_SHARD_COUNT (16)
     /// Optional proxy-overwritten single-IP header (such as `"CF-Connecting-IP"` or `"X-Real-IP"`)
     /// checked before `X-Forwarded-For` when `trust_proxy` is true.
     + client_ip_header: String ("")
+    /// When true (with `trust_proxy: true`), also inspects RFC 7239 `Forwarded` headers.
+    + trust_forwarded: bool (false)
+    /// Optional allowlist of trusted proxy peer IPs; when non-empty, proxy headers are ignored
+    /// unless `req.peer_address.ip()` matches an entry.
+    + trusted_proxies: Array[String] (.{})
     /// Optional predicate returning `true` to bypass rate limiting for a request (for example
     /// health-check endpoints or internal traffic).
     + skip_fn: ?atomic fn(http.Request)(bool) (null)
@@ -93,6 +106,7 @@ class RateLimitBucket {
     window_start_ms: uint
     count: uint
     prev_count: uint (0)
+    tokens: f64 (0.0)
     last_seq: uint (0)
 }
 
@@ -101,13 +115,28 @@ class RateLimiterShard {
     ops: uint (0)
     seq: uint (0)
 
-    fn purge_expired(now_mono: uint, window_ms: uint, sliding: bool) uint {
-        let expire_span = sliding ? sat_mul_uint(window_ms, 2) : window_ms
+    fn purge_expired(now_mono: uint, window_ms: uint, strategy: RateLimitStrategy, max_req: uint, burst_cap: uint) uint {
         let expired = Array[String].new()
-        each this.buckets as b, k {
-            let elapsed = now_mono >= b.window_start_ms ? now_mono - b.window_start_ms : 0
-            if elapsed >= expire_span || (sliding && elapsed >= window_ms && b.count == 0) {
-                expired.append(k)
+        if strategy == RateLimitStrategy.token_bucket {
+            let cap_f = burst_cap.to(f64)
+            let rate_per_ms = max_req > 0 ? (max_req.to(f64) / window_ms.to(f64)) : 0.0
+            each this.buckets as b, k {
+                let elapsed = now_mono >= b.window_start_ms ? now_mono - b.window_start_ms : 0
+                if rate_per_ms == 0.0 {
+                    if elapsed >= window_ms : expired.append(k)
+                } else {
+                    let refilled = b.tokens + elapsed.to(f64) * rate_per_ms
+                    if refilled >= cap_f : expired.append(k)
+                }
+            }
+        } else {
+            let sliding = strategy == RateLimitStrategy.sliding_window
+            let expire_span = sliding ? sat_mul_uint(window_ms, 2) : window_ms
+            each this.buckets as b, k {
+                let elapsed = now_mono >= b.window_start_ms ? now_mono - b.window_start_ms : 0
+                if elapsed >= expire_span || (sliding && elapsed >= window_ms && b.count == 0) {
+                    expired.append(k)
+                }
             }
         }
         each expired as k : this.buckets.remove(k)
@@ -130,26 +159,29 @@ class RateLimiterShard {
     }
 }
 
-/// Thread-safe, sharded, bounded in-memory rate limiter supporting fixed-window and
-/// sliding-window counter strategies.
+/// Thread-safe, sharded, bounded in-memory rate limiter supporting fixed-window,
+/// sliding-window counter, and token-bucket strategies with LRU eviction.
 + class RateLimiter $atomic is RateLimitStore {
     - shards: Array[core.Lock[RateLimiterShard]]
     - shard_cap: uint
     - max_requests: uint
+    - burst_cap: uint
     - window_ms: uint
-    - sliding: bool
+    - strategy: RateLimitStrategy
     /// Maximum entries configured for this limiter (`0` = unlimited).
     ~ max_entries: uint
 
     /// Creates a rate limiter allowing `max_requests` requests per `window_ms` milliseconds.
     ///
     /// Optional `max_entries` bounds memory usage (default `DEFAULT_MAX_RATE_LIMIT_ENTRIES`, `0` = unlimited).
-    /// Optional `strategy` chooses `fixed_window` (default) or `sliding_window`.
+    /// Optional `strategy` chooses `fixed_window` (default), `sliding_window`, or `token_bucket`.
+    /// Optional `burst` sets token-bucket burst capacity (`0` defaults to `max_requests`).
     + static fn new(
         max_requests: uint,
         window_ms: uint,
         max_entries: uint (DEFAULT_MAX_RATE_LIMIT_ENTRIES),
-        strategy: RateLimitStrategy (RateLimitStrategy.fixed_window)
+        strategy: RateLimitStrategy (RateLimitStrategy.fixed_window),
+        burst: uint (0)
     ) SELF {
         let num_shards: uint = (max_entries > 0 && max_entries < RATELIMIT_SHARD_COUNT * 4) ? 1 : RATELIMIT_SHARD_COUNT
         let per_shard_cap: uint = 0
@@ -164,12 +196,14 @@ class RateLimiterShard {
             shards.append(lk)
             i++
         }
+        let effective_burst = burst > 0 ? burst : max_requests
         return SELF {
             shards: shards
             shard_cap: per_shard_cap
             max_requests: max_requests
+            burst_cap: effective_burst
             window_ms: window_ms > 0 ? window_ms : 1000
-            sliding: strategy == RateLimitStrategy.sliding_window
+            strategy: strategy
             max_entries: max_entries
         }
     }
@@ -226,7 +260,8 @@ class RateLimiterShard {
         let now_unix_ms = time.unix_ms()
         let window_ms = this.window_ms
         let max_req = this.max_requests
-        let sliding = this.sliding
+        let burst_cap = this.burst_cap
+        let strategy = this.strategy
         let cap = this.shard_cap
         let shard_lock = this.shard_for_bytes(key)
 
@@ -235,10 +270,85 @@ class RateLimiterShard {
                 s.ops++
                 if s.ops >= RATELIMIT_CLEANUP_INTERVAL {
                     s.ops = 0
-                    s.purge_expired(now_mono, window_ms, sliding)
+                    s.purge_expired(now_mono, window_ms, strategy, max_req, burst_cap)
                 }
             }
 
+            if strategy == RateLimitStrategy.token_bucket {
+                let cap_f = burst_cap.to(f64)
+                let rate_per_ms = max_req > 0 ? (max_req.to(f64) / window_ms.to(f64)) : 0.0
+                let bucket = s.buckets.get(key) ! null
+                let cur_tokens = cap_f
+                if isset(bucket) {
+                    let elapsed = now_mono >= bucket.window_start_ms ? now_mono - bucket.window_start_ms : 0
+                    cur_tokens = bucket.tokens + elapsed.to(f64) * rate_per_ms
+                    if cur_tokens > cap_f : cur_tokens = cap_f
+                }
+
+                let cost_f = cost.to(f64)
+                if !mutate {
+                    let rem = cur_tokens >= 0.0 ? cur_tokens.to(uint) : 0
+                    let deficit_ms = (cur_tokens < cap_f && rate_per_ms > 0.0) ? ((cap_f - cur_tokens) / rate_per_ms).to(uint) : 0
+                    let reset_unix = sat_add_uint(sat_add_uint(now_unix_ms, deficit_ms), 999) / 1000
+                    let retry_ms = (rem == 0 && rate_per_ms > 0.0) ? ((1.0 - cur_tokens) / rate_per_ms + 0.999).to(uint) : 0
+                    return RateLimitResult {
+                        allowed: rem > 0
+                        limit: burst_cap
+                        remaining: rem
+                        retry_after_seconds: rem > 0 ? 0 : (rate_per_ms > 0.0 ? ceil_seconds(retry_ms) : ceil_seconds(window_ms))
+                        reset_unix_seconds: reset_unix
+                    }
+                }
+
+                let allowed = cost_f <= cur_tokens + 1e-9
+                let next_tokens = allowed ? (cur_tokens - cost_f) : cur_tokens
+                if next_tokens < 0.0 : next_tokens = 0.0
+
+                if !isset(bucket) {
+                    if cap > 0 && s.buckets.length >= cap {
+                        s.purge_expired(now_mono, window_ms, strategy, max_req, burst_cap)
+                        while s.buckets.length >= cap {
+                            if !s.evict_oldest() : break
+                        }
+                    }
+                    s.seq++
+                    s.buckets.set(key, RateLimitBucket {
+                        window_start_ms: now_mono
+                        count: 0
+                        prev_count: 0
+                        tokens: next_tokens
+                        last_seq: s.seq
+                    })
+                } else {
+                    s.seq++
+                    bucket.window_start_ms = now_mono
+                    bucket.tokens = next_tokens
+                    bucket.last_seq = s.seq
+                }
+
+                let rem = next_tokens.to(uint)
+                let full_ms = (next_tokens < cap_f && rate_per_ms > 0.0) ? ((cap_f - next_tokens) / rate_per_ms + 0.999).to(uint) : 0
+                let reset_unix = sat_add_uint(sat_add_uint(now_unix_ms, full_ms), 999) / 1000
+                let retry_sec: uint = 0
+                if !allowed {
+                    if rate_per_ms > 0.0 {
+                        let need = cost_f - cur_tokens
+                        let need_ms = need > 0.0 ? (need / rate_per_ms + 0.999).to(uint) : 1
+                        retry_sec = ceil_seconds(need_ms)
+                    } else {
+                        retry_sec = ceil_seconds(window_ms)
+                    }
+                }
+                return RateLimitResult {
+                    allowed: allowed
+                    limit: burst_cap
+                    remaining: rem
+                    retry_after_seconds: retry_sec
+                    reset_unix_seconds: reset_unix
+                }
+            }
+
+            let sliding = strategy == RateLimitStrategy.sliding_window
             let bucket = s.buckets.get(key) ! null
             if !isset(bucket) {
                 let reset_unix = sat_add_uint(sat_add_uint(now_unix_ms, window_ms), 999) / 1000
@@ -253,7 +363,7 @@ class RateLimiterShard {
                 }
                 let allowed = cost <= max_req
                 if cap > 0 && s.buckets.length >= cap {
-                    s.purge_expired(now_mono, window_ms, sliding)
+                    s.purge_expired(now_mono, window_ms, strategy, max_req, burst_cap)
                     while s.buckets.length >= cap {
                         if !s.evict_oldest() : break
                     }
@@ -316,10 +426,10 @@ class RateLimiterShard {
                         reset_unix_seconds: reset_unix
                     }
                 }
+                s.seq++
+                bucket.last_seq = s.seq
                 if cost <= avail {
-                    s.seq++
                     bucket.count += cost
-                    bucket.last_seq = s.seq
                     return RateLimitResult {
                         allowed: true
                         limit: max_req
@@ -424,11 +534,13 @@ class RateLimiterShard {
     + fn cleanup() uint @threadsafe {
         let now_mono = time.mono_ms()
         let window_ms = this.window_ms
-        let sliding = this.sliding
+        let strategy = this.strategy
+        let max_req = this.max_requests
+        let burst_cap = this.burst_cap
         let removed: uint = 0
         each this.shards as shard_lock {
             lock shard_lock as s {
-                removed += s.purge_expired(now_mono, window_ms, sliding)
+                removed += s.purge_expired(now_mono, window_ms, strategy, max_req, burst_cap)
             }
         }
         return removed
@@ -438,11 +550,13 @@ class RateLimiterShard {
     + fn count() uint @threadsafe {
         let now_mono = time.mono_ms()
         let window_ms = this.window_ms
-        let sliding = this.sliding
+        let strategy = this.strategy
+        let max_req = this.max_requests
+        let burst_cap = this.burst_cap
         let total: uint = 0
         each this.shards as shard_lock {
             lock shard_lock as s {
-                s.purge_expired(now_mono, window_ms, sliding)
+                s.purge_expired(now_mono, window_ms, strategy, max_req, burst_cap)
                 total += s.buckets.length
             }
         }
@@ -455,13 +569,90 @@ fn ceil_seconds(ms: uint) uint {
     return secs > 0 ? secs : 1
 }
 
-/// Applies `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` (and `Retry-After`
-/// when blocked) onto `headers` without overwriting headers already set by a handler.
-+ fn apply_rate_limit_headers(headers: http.Headers, result: RateLimitResult) {
-    if !headers.has("x-ratelimit-limit") : headers.append("X-RateLimit-Limit", "" + result.limit)
-    if !headers.has("x-ratelimit-remaining") : headers.append("X-RateLimit-Remaining", "" + (result.allowed ? result.remaining : 0))
-    if !headers.has("x-ratelimit-reset") : headers.append("X-RateLimit-Reset", "" + result.reset_unix_seconds)
+fn rate_limit_reset_delta(reset_unix_seconds: uint) uint {
+    let now_sec = time.unix_ms() / 1000
+    return reset_unix_seconds > now_sec ? reset_unix_seconds - now_sec : 0
+}
+
+/// Applies rate-limit response headers (`X-RateLimit-*`, optional IETF `RateLimit-*`,
+/// and `Retry-After` when blocked) onto `headers` without overwriting headers already set.
++ fn apply_rate_limit_headers(
+    headers: http.Headers,
+    result: RateLimitResult,
+    standard_headers: bool (false),
+    legacy_headers: bool (true)
+) {
+    let rem_str = "" + (result.allowed ? result.remaining : 0)
+    let lim_str = "" + result.limit
+    if legacy_headers {
+        if !headers.has("x-ratelimit-limit") : headers.append("X-RateLimit-Limit", lim_str)
+        if !headers.has("x-ratelimit-remaining") : headers.append("X-RateLimit-Remaining", rem_str)
+        if !headers.has("x-ratelimit-reset") : headers.append("X-RateLimit-Reset", "" + result.reset_unix_seconds)
+    }
+    if standard_headers {
+        if !headers.has("ratelimit-limit") : headers.append("RateLimit-Limit", lim_str)
+        if !headers.has("ratelimit-remaining") : headers.append("RateLimit-Remaining", rem_str)
+        if !headers.has("ratelimit-reset") : headers.append("RateLimit-Reset", "" + rate_limit_reset_delta(result.reset_unix_seconds))
+    }
     if !result.allowed && !headers.has("retry-after") : headers.append("Retry-After", "" + result.retry_after_seconds)
+}
+
+/// Returns a `key_fn` extracting the client IP address using `options`.
++ fn rate_limit_key_ip(options: ?ClientIpOptions (null)) atomic fn(http.Request)(String) {
+    let opts = options ?? ClientIpOptions {}
+    let trust_proxy = opts.trust_proxy
+    let trusted_hops = opts.trusted_hops
+    let client_ip_header = opts.client_ip_header
+    let trust_forwarded = opts.trust_forwarded
+    let trusted_proxies_joined = opts.trusted_proxies.join("\n")
+
+    return fn(req: http.Request) String {
+        let peer = req.peer_address.ip()
+        if !trust_proxy || !is_trusted_proxy_peer_joined(peer, trusted_proxies_joined) : return peer
+        return extract_client_ip_req(req, trusted_hops, client_ip_header, trust_forwarded)
+    }
+}
+
+/// Returns a `key_fn` combining client IP and request path (`"<ip>:<path>"`) for per-route quotas.
++ fn rate_limit_key_ip_and_path(options: ?ClientIpOptions (null)) atomic fn(http.Request)(String) {
+    let opts = options ?? ClientIpOptions {}
+    let trust_proxy = opts.trust_proxy
+    let trusted_hops = opts.trusted_hops
+    let client_ip_header = opts.client_ip_header
+    let trust_forwarded = opts.trust_forwarded
+    let trusted_proxies_joined = opts.trusted_proxies.join("\n")
+
+    return fn(req: http.Request) String {
+        let peer = req.peer_address.ip()
+        let ip = (trust_proxy && is_trusted_proxy_peer_joined(peer, trusted_proxies_joined))
+            ? extract_client_ip_req(req, trusted_hops, client_ip_header, trust_forwarded)
+            : peer
+        return ip + ":" + req.path
+    }
+}
+
+/// Returns a `key_fn` keying requests by request header `header_name` (for example `"X-API-Key"`),
+/// optionally falling back to client IP when the header is missing or empty.
++ fn rate_limit_key_header(
+    header_name: String,
+    fallback_to_ip: bool (true),
+    ip_options: ?ClientIpOptions (null)
+) atomic fn(http.Request)(String) {
+    let opts = ip_options ?? ClientIpOptions {}
+    let trust_proxy = opts.trust_proxy
+    let trusted_hops = opts.trusted_hops
+    let client_ip_header = opts.client_ip_header
+    let trust_forwarded = opts.trust_forwarded
+    let trusted_proxies_joined = opts.trusted_proxies.join("\n")
+
+    return fn(req: http.Request) String {
+        let hv = trim_ascii_ws(req.header(header_name) ! "")
+        if hv.length > 0 : return "hdr:" + hv.to_string()
+        if !fallback_to_ip : return ""
+        let peer = req.peer_address.ip()
+        if !trust_proxy || !is_trusted_proxy_peer_joined(peer, trusted_proxies_joined) : return "ip:" + peer
+        return "ip:" + extract_client_ip_req(req, trusted_hops, client_ip_header, trust_forwarded)
+    }
 }
 
 /// Creates a rate-limiting middleware backed by an existing `RateLimiter` or custom
@@ -472,6 +663,10 @@ fn ceil_seconds(ms: uint) uint {
     let trust_proxy = opts.trust_proxy
     let trusted_hops = opts.trusted_hops
     let client_ip_header = opts.client_ip_header
+    let trust_forwarded = opts.trust_forwarded
+    let trusted_proxies_joined = opts.trusted_proxies.join("\n")
+    let legacy_headers = opts.legacy_headers
+    let standard_headers = opts.standard_headers
     let skip_fn = opts.skip_fn
     let cost_fn = opts.cost_fn
     let on_limited = opts.on_limited
@@ -480,57 +675,75 @@ fn ceil_seconds(ms: uint) uint {
 
     return fn(req: http.Request, next: Handler) http.Response {
         if isset(skip_fn) && skip_fn(req) : return next(req)
-        let key = isset(key_fn)
-            ? key_fn(req)
-            : (trust_proxy ? extract_client_ip_req(req, trusted_hops, client_ip_header) : req.peer_address.ip())
+        let key = ""
+        if isset(key_fn) {
+            key = key_fn(req)
+        } else {
+            let peer = req.peer_address.ip()
+            key = (trust_proxy && is_trusted_proxy_peer_joined(peer, trusted_proxies_joined))
+                ? extract_client_ip_req(req, trusted_hops, client_ip_header, trust_forwarded)
+                : peer
+        }
         let result = isset(cost_fn) ? limiter.check_n(key, cost_fn(req)) : limiter.check(key)
         if !result.allowed {
             let res = isset(on_limited) ? on_limited(req, result) : http.Response.text(message, status_code)
-            apply_rate_limit_headers(res.headers, result)
+            apply_rate_limit_headers(res.headers, result, standard_headers, legacy_headers)
             return res
         }
 
         let res = next(req)
-        res.headers.set("X-RateLimit-Limit", "" + result.limit)
-        res.headers.set("X-RateLimit-Remaining", "" + result.remaining)
-        res.headers.set("X-RateLimit-Reset", "" + result.reset_unix_seconds)
+        if legacy_headers {
+            res.headers.set("X-RateLimit-Limit", "" + result.limit)
+            res.headers.set("X-RateLimit-Remaining", "" + result.remaining)
+            res.headers.set("X-RateLimit-Reset", "" + result.reset_unix_seconds)
+        }
+        if standard_headers {
+            res.headers.set("RateLimit-Limit", "" + result.limit)
+            res.headers.set("RateLimit-Remaining", "" + result.remaining)
+            res.headers.set("RateLimit-Reset", "" + rate_limit_reset_delta(result.reset_unix_seconds))
+        }
         return res
     }
 }
 
 /// Creates a thread-safe in-memory rate limiter middleware.
 ///
-/// Adds `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` to every
-/// response. When a key exceeds `max_requests` in the window, responds with `429 Too Many
-/// Requests` and a `Retry-After` header.
+/// Adds `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` (and optional IETF
+/// `RateLimit-*` headers) to every response. When a key exceeds `max_requests` in the window,
+/// responds with `429 Too Many Requests` and a `Retry-After` header.
 + fn rate_limit_middleware(options: ?RateLimitOptions (null)) Middleware {
     let opts = options ?? RateLimitOptions {}
     let window_ms = opts.window_ms ?? sat_mul_uint(opts.window_seconds, 1000)
-    let limiter = RateLimiter.new(opts.max_requests, window_ms, opts.max_entries, opts.strategy)
+    let limiter = RateLimiter.new(opts.max_requests, window_ms, opts.max_entries, opts.strategy, opts.burst)
     return rate_limit_middleware_with(limiter, opts)
 }
 
 /// Zero-copy `DirectMiddleware` rate limiter backed by `limiter` (`RateLimiter` or any
 /// `RateLimitStore`) for use with `http.DirectHandler`.
 ///
-/// Short-circuits blocked requests with `status_code` (default 429) and `X-RateLimit-*` /
+/// Short-circuits blocked requests with `status_code` (default 429) and rate-limit /
 /// `Retry-After` headers without allocating an `http.Request`.
 + fn rate_limit_direct_middleware(limiter: $L, options: ?RateLimitOptions (null)) DirectMiddleware {
     let opts = options ?? RateLimitOptions {}
     let trust_proxy = opts.trust_proxy
     let trusted_hops = opts.trusted_hops
     let client_ip_header = opts.client_ip_header
+    let trust_forwarded = opts.trust_forwarded
+    let trusted_proxies_joined = opts.trusted_proxies.join("\n")
+    let legacy_headers = opts.legacy_headers
+    let standard_headers = opts.standard_headers
     let message = opts.message
     let status_code = opts.status_code
 
     return fn(req: &http.RequestView, res: http.ResponseWriter, next: http.DirectHandler) {
-        let key = trust_proxy
-            ? extract_client_ip_req_view(req, trusted_hops, client_ip_header)
-            : req.peer_address.ip()
+        let peer = req.peer_address.ip()
+        let key = (trust_proxy && is_trusted_proxy_peer_joined(peer, trusted_proxies_joined))
+            ? extract_client_ip_req_view(req, trusted_hops, client_ip_header, trust_forwarded)
+            : peer
         let result = limiter.check(key)
         if !result.allowed {
             let hdrs = http.Headers.new()
-            apply_rate_limit_headers(hdrs, result)
+            apply_rate_limit_headers(hdrs, result, standard_headers, legacy_headers)
             res.send(message, status_code, "text/plain; charset=utf-8", hdrs)
             return
         }

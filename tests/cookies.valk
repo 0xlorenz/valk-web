@@ -372,3 +372,105 @@ test "Cookies: zero-copy find_cookie_view, CookieScanner, each_cookie, max_cooki
     assert(web.format_set_cookie("bad;name", "v") == "")
     assert(web.format_set_cookie("ok", "bad\r\nval") == "")
 }
+
+test "Cookies: CookieCipher zero-alloc encrypt_in/decrypt_in, needs_rekey, CookieOptions builder, and ResponseCookieJar" {
+    let old_cipher = web.CookieCipher.new("enc-key-v1") !!
+    let new_cipher = web.CookieCipher.new("enc-key-v2", .{ "enc-key-v1" }) !!
+
+    // Small payload (stack path <= 256 bytes)
+    let small = "session-payload-123"
+    let enc_buf: [u8 x 256] = { 0... }
+    let en = old_cipher.encrypt_in(small, &enc_buf, "aad-1") !!
+    let tok_old = (&enc_buf[0 .. en]).to_string()
+    assert(new_cipher.needs_rekey(tok_old, "aad-1"))
+    assert(!new_cipher.needs_rekey(tok_old, "wrong-aad"))
+
+    let dec_buf: [u8 x 128] = { 0... }
+    let dn = new_cipher.decrypt_in(tok_old, &dec_buf, "aad-1") !!
+    assert((&dec_buf[0 .. dn]).to_string() == small)
+
+    // Fresh token encrypted with primary key does not need rekey
+    let tok_new = new_cipher.encrypt(small, "aad-1") !!
+    assert(!new_cipher.needs_rekey(tok_new, "aad-1"))
+
+    // Large payload (> 256 bytes heap path)
+    let big_bb = ByteBuffer.new(400)
+    let i: uint = 0
+    while i < 320 {
+        big_bb.write_byte('A')
+        i++
+    }
+    let big = big_bb.into_string()
+    let big_enc = [u8]{ 0 x web.CookieCipher.encrypted_size(big.bytes) }
+    let big_en = new_cipher.encrypt_in(big, big_enc, "big") !!
+    let big_dec = [u8]{ 0 x web.CookieCipher.max_decrypted_size(big_en) }
+    let big_dn = new_cipher.decrypt_in(big_enc.view(0, big_en), big_dec, "big") !!
+    assert(big_dec.view(0, big_dn).to_string() == big)
+
+    // Fluent CookieOptions builder
+    let opts = web.CookieOptions.insecure_dev()
+        .with_path("/app")
+        .with_domain("example.com")
+        .with_max_age(3600)
+        .with_same_site("Strict")
+        .with_http_only(true)
+    let hdr = opts.format("sid", "abc")
+    assert(hdr.contains("Path=/app"))
+    assert(hdr.contains("Domain=example.com"))
+    assert(hdr.contains("Max-Age=3600"))
+    assert(hdr.contains("SameSite=Strict"))
+    assert(hdr.contains("HttpOnly"))
+    assert(!hdr.contains("Secure"))
+
+    let sess_opts = web.CookieOptions.session().with_partitioned(true)
+    sess_opts.validate() !!
+
+    // ResponseCookieJar deduplication, signed/encrypted, delete, and apply
+    let signer = web.CookieSigner.new("jar-sign-key") !!
+    let jar = web.ResponseCookieJar.new(web.CookieOptions.insecure_dev())
+    jar.set("theme", "light")
+    jar.set("theme", "dark") // overwrites earlier value for same name
+    jar.set_signed("uid", "u42", signer, null, "uid")
+    jar.set_encrypted("prefs", "{\"a\":1}", new_cipher, null, "prefs") !!
+    jar.delete("legacy")
+    assert(jar.length == 4)
+    assert(jar.has("theme") && jar.has("uid") && jar.has("prefs") && jar.has("legacy"))
+
+    let res = http.Response.text("ok")
+    jar.apply(res)
+    let sc = res.headers.get_all("set-cookie")
+    assert(sc.length == 4)
+    let joined = sc.join("\n")
+    assert(joined.contains("theme=dark") && !joined.contains("theme=light"))
+    assert(joined.contains("legacy=;"))
+
+    // HTTP round-trip with CookieSigner/CookieCipher set_cookie & get_cookie
+    let port: u16 = 19854
+    let srv_signer = web.CookieSigner.new("rot-new", .{ "rot-old" }) !!
+    let srv_cipher = web.CookieCipher.new("crot-new", .{ "crot-old" }) !!
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        if req.path == "/set" {
+            let r = http.Response.text("set")
+            let o = web.CookieOptions.insecure_dev()
+            srv_signer.set_cookie(r, "s", "hello-signed", o, "s")
+            srv_cipher.set_cookie(r, "e", "hello-enc", o, "e") ! return http.Response.empty(500)
+            return r
+        }
+        let s = srv_signer.get_cookie(req, "s", "s") ! "missing-s"
+        let e = srv_cipher.get_cookie(req, "e", "e") ! "missing-e"
+        return http.Response.text(s + "|" + e)
+    })
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let client = http.Client.new()
+    let base = "http://127.0.0.1:" + port
+    let rs = client.get(base + "/set") !!
+    assert(rs.status == 200)
+    let rg = client.get(base + "/get") !!
+    assert(rg.body == "hello-signed|hello-enc")
+
+    client.close()
+    server.shutdown()
+    await running !!
+}

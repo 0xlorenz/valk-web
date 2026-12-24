@@ -1,4 +1,5 @@
 use valk.http
+use valk.io
 
 /// Configuration for `cors_middleware`, `apply_cors_headers`, and `cors_preflight_direct_middleware`.
 ///
@@ -319,4 +320,254 @@ fn append_vary_headers(headers: http.Headers, token: String) {
 fn append_header_if_absent(headers: http.Headers, name: String, value: String) {
     if value.bytes == 0 : return
     if !headers.has(name) : headers.append(name, value)
+}
+
+value CSP_NONCE_BYTES (16)
+
+// Thread-local map of in-flight request pointer -> active CSP nonce
+global active_csp_nonces: HashMap[uint, String] (.new())
+
+/// Generates a cryptographically random base64url CSP nonce (default 16 random bytes = 128 bits).
++ fn csp_nonce_token(num_bytes: uint (CSP_NONCE_BYTES)) String {
+    return random_token(num_bytes > 0 ? num_bytes : CSP_NONCE_BYTES)
+}
+
+/// Formats `nonce` as a CSP source expression (`'nonce-<nonce>'`).
++ fn csp_nonce_source(nonce: local &[u8]) String {
+    let buf = ByteBuffer.new(nonce.length + 8)
+    buf.write("'nonce-")
+    buf.write(nonce)
+    buf.write_byte('\'')
+    return buf.into_string()
+}
+
+/// Returns the per-request CSP nonce assigned by `csp_nonce_middleware`, or `null` when absent.
++ fn csp_nonce(req: http.Request) ?String {
+    return active_csp_nonces.get(request_key(req)) ! null
+}
+
+class CspDirective {
+    name: String
+    value: String
+}
+
+/// Fluent builder for safe `Content-Security-Policy` header values.
+///
+/// Strips ASCII control characters and semicolons from directive tokens to prevent header injection.
++ class CspBuilder {
+    - directives: Array[CspDirective] (.{})
+
+    /// Creates an empty CSP builder.
+    + static fn new() SELF {
+        return SELF {}
+    }
+
+    /// Creates a strict modern CSP baseline (`default-src 'none'`, `'self'` for scripts/styles/images/fonts/connect/base-uri/form-action, `frame-ancestors 'none'`, `object-src 'none'`).
+    + static fn strict() SELF {
+        return SELF.new()
+            .default_src(.{ "'none'" })
+            .script_src(.{ "'self'" })
+            .style_src(.{ "'self'" })
+            .img_src(.{ "'self'" })
+            .font_src(.{ "'self'" })
+            .connect_src(.{ "'self'" })
+            .base_uri(.{ "'self'" })
+            .form_action(.{ "'self'" })
+            .frame_ancestors(.{ "'none'" })
+            .object_src(.{ "'none'" })
+    }
+
+    /// Sets or replaces directive `name` with `sources` (space-separated).
+    + fn directive(name: String, sources: Array[String]) SELF {
+        let clean_name = sanitize_csp_token(name)
+        if clean_name.bytes == 0 : return this
+        let buf = ByteBuffer.new(64)
+        let first = true
+        each sources as src {
+            let tok = sanitize_csp_token(src)
+            if tok.bytes == 0 : continue
+            if !first : buf.write_byte(' ')
+            buf.write(tok)
+            first = false
+        }
+        let val = buf.into_string()
+        each this.directives as d {
+            if d.name.equals_ignore_ascii_case(clean_name) {
+                d.value = val
+                return this
+            }
+        }
+        this.directives.append(CspDirective { name: clean_name, value: val })
+        return this
+    }
+
+    /// Sets a valueless flag directive (e.g. `upgrade-insecure-requests`).
+    fn flag_directive(name: String) SELF {
+        each this.directives as d {
+            if d.name.equals_ignore_ascii_case(name) {
+                d.value = ""
+                return this
+            }
+        }
+        this.directives.append(CspDirective { name: name, value: "" })
+        return this
+    }
+
+    /// Sets `default-src`.
+    + fn default_src(sources: Array[String]) SELF { return this.directive("default-src", sources) }
+    /// Sets `script-src`.
+    + fn script_src(sources: Array[String]) SELF { return this.directive("script-src", sources) }
+    /// Sets `style-src`.
+    + fn style_src(sources: Array[String]) SELF { return this.directive("style-src", sources) }
+    /// Sets `img-src`.
+    + fn img_src(sources: Array[String]) SELF { return this.directive("img-src", sources) }
+    /// Sets `font-src`.
+    + fn font_src(sources: Array[String]) SELF { return this.directive("font-src", sources) }
+    /// Sets `connect-src`.
+    + fn connect_src(sources: Array[String]) SELF { return this.directive("connect-src", sources) }
+    /// Sets `media-src`.
+    + fn media_src(sources: Array[String]) SELF { return this.directive("media-src", sources) }
+    /// Sets `object-src`.
+    + fn object_src(sources: Array[String]) SELF { return this.directive("object-src", sources) }
+    /// Sets `frame-src`.
+    + fn frame_src(sources: Array[String]) SELF { return this.directive("frame-src", sources) }
+    /// Sets `frame-ancestors`.
+    + fn frame_ancestors(sources: Array[String]) SELF { return this.directive("frame-ancestors", sources) }
+    /// Sets `base-uri`.
+    + fn base_uri(sources: Array[String]) SELF { return this.directive("base-uri", sources) }
+    /// Sets `form-action`.
+    + fn form_action(sources: Array[String]) SELF { return this.directive("form-action", sources) }
+    /// Sets `worker-src`.
+    + fn worker_src(sources: Array[String]) SELF { return this.directive("worker-src", sources) }
+    /// Sets `manifest-src`.
+    + fn manifest_src(sources: Array[String]) SELF { return this.directive("manifest-src", sources) }
+    /// Sets `report-uri`.
+    + fn report_uri(uri: String) SELF { return this.directive("report-uri", .{ uri }) }
+    /// Sets `report-to`.
+    + fn report_to(group: String) SELF { return this.directive("report-to", .{ group }) }
+    /// Adds `upgrade-insecure-requests`.
+    + fn upgrade_insecure_requests() SELF { return this.flag_directive("upgrade-insecure-requests") }
+    /// Adds `block-all-mixed-content`.
+    + fn block_all_mixed_content() SELF { return this.flag_directive("block-all-mixed-content") }
+
+    /// Formats the assembled `Content-Security-Policy` header string.
+    + fn build() String {
+        if this.directives.length == 0 : return ""
+        let buf = ByteBuffer.new(128)
+        this.build_into(buf) ! return ""
+        return buf.into_string()
+    }
+
+    /// Writes the assembled `Content-Security-Policy` header value directly to `out`,
+    /// returning the bytes written.
+    + fn build_into(out: io.Writer) uint !io.IoError {
+        let written: uint = 0
+        let first = true
+        each this.directives as d {
+            if !first {
+                io.write_all(out, "; ") !>
+                written += 2
+            }
+            io.write_all(out, d.name) !>
+            written += d.name.bytes
+            if d.value.bytes > 0 {
+                io.write_all(out, " ") !>
+                io.write_all(out, d.value) !>
+                written += 1 + d.value.bytes
+            }
+            first = false
+        }
+        return written
+    }
+}
+
+fn sanitize_csp_token(raw: local &[u8]) String {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.length == 0 : return ""
+    let clean = true
+    let i: uint = 0
+    while i < trimmed.length {
+        let ch = trimmed[i++]
+        if ch < 0x21 || ch >= 0x7f || ch == ';' || ch == ',' {
+            clean = false
+            break
+        }
+    }
+    if clean : return trimmed.to_string()
+    let buf = ByteBuffer.new(trimmed.length)
+    i = 0
+    while i < trimmed.length {
+        let ch = trimmed[i++]
+        if ch >= 0x21 && ch < 0x7f && ch != ';' && ch != ',' : buf.write_byte(ch)
+    }
+    return buf.into_string()
+}
+
+/// Configuration for `csp_nonce_middleware`.
++ class CspNonceOptions {
+    /// Policy template containing `{nonce}` placeholders (for example
+    /// `"default-src 'self'; script-src 'self' 'nonce-{nonce}'"`).
+    + policy_template: String
+    /// When true, emits `Content-Security-Policy-Report-Only` instead of `Content-Security-Policy`.
+    + report_only: bool (false)
+    /// Number of random bytes used for each per-request nonce; defaults to 16 (128 bits).
+    + nonce_bytes: uint (CSP_NONCE_BYTES)
+}
+
+/// Creates a middleware that generates a fresh per-request CSP nonce (exposed via `csp_nonce(req)`),
+/// substitutes every `{nonce}` occurrence in `options.policy_template`, and sets the resulting
+/// CSP header unless the handler already defined one.
++ fn csp_nonce_middleware(options: CspNonceOptions) Middleware {
+    let template = options.policy_template
+    let header_name = options.report_only ? "Content-Security-Policy-Report-Only" : "Content-Security-Policy"
+    let header_lookup = options.report_only ? "content-security-policy-report-only" : "content-security-policy"
+    let nonce_bytes = options.nonce_bytes > 0 ? options.nonce_bytes : CSP_NONCE_BYTES
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let nonce = csp_nonce_token(nonce_bytes)
+        let rkey = request_key(req)
+        let prev = active_csp_nonces.get(rkey) ! null
+        active_csp_nonces.set(rkey, nonce)
+        defer {
+            if isset(prev) : active_csp_nonces.set(rkey, prev)
+            else : active_csp_nonces.remove(rkey)
+        }
+
+        let res = next(req)
+        if template.bytes > 0 && !res.headers.has(header_lookup) {
+            res.headers.append(header_name, replace_nonce_placeholder(template, nonce))
+        }
+        return res
+    }
+}
+
+fn replace_nonce_placeholder(template: local &[u8], nonce: local &[u8]) String {
+    let placeholder = "{nonce}"
+    let buf = ByteBuffer.new(template.length + nonce.length * 2)
+    let pos: uint = 0
+    while pos < template.length {
+        let idx = find_subslice(template, placeholder, pos)
+        if idx >= template.length {
+            buf.write(template.view(pos, template.length - pos))
+            break
+        }
+        if idx > pos : buf.write(template.view(pos, idx - pos))
+        buf.write(nonce)
+        pos = idx + placeholder.length
+    }
+    return buf.into_string()
+}
+
+fn find_subslice(haystack: local &[u8], needle: local &[u8], start: uint) uint {
+    if needle.length == 0 || start + needle.length > haystack.length : return haystack.length
+    let i = start
+    let limit = haystack.length - needle.length
+    let first = needle[0]
+    while i <= limit {
+        let pos = haystack.index_of_byte(first, i) ! return haystack.length
+        if pos > limit : return haystack.length
+        if haystack.view(pos, needle.length).equals(needle) : return pos
+        i = pos + 1
+    }
+    return haystack.length
 }

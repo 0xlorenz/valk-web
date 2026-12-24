@@ -1,12 +1,15 @@
+use valk.compress
 use valk.crypto
 use valk.http
+use valk.sync
 use valk.time
 
 value REQUEST_ID_BYTES (16)
 
-// Thread-local maps of in-flight request pointer -> request ID / authenticated username
+// Thread-local maps of in-flight request pointer -> request ID / authenticated username / cancel token
 global active_request_ids: HashMap[uint, String] (.new())
 global active_basic_users: HashMap[uint, String] (.new())
+global active_cancels: HashMap[uint, sync.CancelToken] (.new())
 
 /// Configuration for `request_id_middleware`.
 + class RequestIdOptions {
@@ -381,4 +384,481 @@ fn extract_bearer_view(header: local &[u8]) ?local &[u8] {
 /// a route), preventing browsers and shared proxies from caching authenticated or sensitive data.
 + fn no_store_middleware() Middleware {
     return cache_control_middleware("no-store")
+}
+
+/// Configuration for `compress_middleware`.
++ class CompressOptions {
+    /// Minimum response body length in bytes to compress; defaults to `1024`.
+    + min_bytes: uint (1024)
+    /// Optional compression level (encoding-specific; `null` uses the codec default).
+    + level: ?uint (null)
+    /// Preferred encodings offered in priority order; defaults to `.{ "zstd", "gzip", "deflate" }`.
+    + encodings: Array[String] (.{ "zstd", "gzip", "deflate" })
+    /// Optional predicate returning `true` to skip compression for a request.
+    + skip_fn: ?atomic fn(http.Request)(bool) (null)
+}
+
+/// Creates a response compression middleware negotiating `zstd`, `gzip`, or `deflate` against
+/// `Accept-Encoding`.
+///
+/// Skips responses that already set `Content-Encoding`, set `Cache-Control: no-transform`,
+/// have status `1xx`/`204`/`304`, come from `HEAD`, have bodies smaller than `min_bytes`,
+/// or carry non-compressible binary MIME types. Appends `Vary: Accept-Encoding` and weakens
+/// any strong `ETag` when the representation is compressed.
++ fn compress_middleware(options: ?CompressOptions (null)) Middleware {
+    let opts = options ?? CompressOptions {}
+    let min_bytes = opts.min_bytes
+    let level = opts.level
+    let enc_joined = opts.encodings.join("\n")
+    let skip_fn = opts.skip_fn
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let res = next(req)
+        if req.method.equals_ignore_ascii_case("HEAD") : return res
+        if res.status < 200 || res.status == 204 || res.status == 304 : return res
+        if res.body.bytes == 0 || res.body.bytes < min_bytes : return res
+        if isset(skip_fn) && skip_fn(req) : return res
+        if res.headers.has("content-encoding") : return res
+        let cc = res.headers.get("cache-control") ! ""
+        if cc.bytes > 0 && contains_token_ignore_case(cc, "no-transform") : return res
+
+        let ct = res.headers.get("content-type") ! res.content_type
+        if !is_compressible_content_type(ct) : return res
+
+        append_vary_headers(res.headers, "Accept-Encoding")
+        let ae = req.header("accept-encoding") ! ""
+        if ae.bytes == 0 : return res
+
+        let chosen = choose_encoding_from_joined(ae, enc_joined)
+        if chosen.bytes == 0 : return res
+
+        let compressed = ""
+        if chosen == "zstd" {
+            compressed = compress.compress(res.body, compress.Format.zstd, level)
+        } else if chosen == "gzip" {
+            compressed = compress.compress(res.body, compress.Format.gzip, level)
+        } else if chosen == "deflate" {
+            compressed = compress.compress(res.body, compress.Format.zlib, level)
+        } else {
+            return res
+        }
+
+        if compressed.bytes >= res.body.bytes : return res
+
+        res.body = compressed
+        res.headers.set("Content-Encoding", chosen)
+        // RFC 9110: strong ETag must be weakened when content coding changes representation bytes
+        let tag = res.headers.get("etag") ! ""
+        if tag.bytes >= 2 && tag[0] == '"' {
+            res.headers.set("ETag", "W/" + tag)
+        }
+        return res
+    }
+}
+
+fn choose_encoding_from_joined(ae: local &[u8], enc_joined: local &[u8]) String {
+    let best = ""
+    let best_q: int = 0
+    let best_spec: int = -1
+    let pos: uint = 0
+    while pos < enc_joined.length {
+        let end = enc_joined.index_of_byte('\n', pos) ! enc_joined.length
+        let cand = enc_joined.view(pos, end - pos)
+        pos = end < enc_joined.length ? end + 1 : enc_joined.length
+        if cand.length == 0 : continue
+        let q, spec = score_encoding(ae, cand)
+        if q > 0 && (q > best_q || (q == best_q && spec > best_spec)) {
+            best = cand.to_string()
+            best_q = q
+            best_spec = spec
+        }
+    }
+    return best
+}
+
+fn contains_token_ignore_case(header: local &[u8], token: local &[u8]) bool {
+    let pos: uint = 0
+    let len = header.length
+    while pos < len {
+        let end = header.index_of_byte(',', pos) ! len
+        let part = trim_ascii_ws(header.view(pos, end - pos))
+        if part.length == token.length && part.equals_ignore_ascii_case(token) : return true
+        pos = end < len ? end + 1 : len
+    }
+    return false
+}
+
+fn is_compressible_content_type(ct: local &[u8]) bool {
+    let semi = ct.index_of_byte(';') ! ct.length
+    let mime = trim_ascii_ws(ct.view(0, semi))
+    if mime.length == 0 : return false
+    if mime.length >= 5 && mime.view(0, 5).equals_ignore_ascii_case("text/") : return true
+    if mime.equals_ignore_ascii_case("application/json") : return true
+    if mime.equals_ignore_ascii_case("application/javascript") : return true
+    if mime.equals_ignore_ascii_case("application/xml") : return true
+    if mime.equals_ignore_ascii_case("application/xhtml+xml") : return true
+    if mime.equals_ignore_ascii_case("application/wasm") : return true
+    if mime.equals_ignore_ascii_case("image/svg+xml") : return true
+    if mime.length > 5 && mime.view(mime.length - 5, 5).equals_ignore_ascii_case("+json") : return true
+    if mime.length > 4 && mime.view(mime.length - 4, 4).equals_ignore_ascii_case("+xml") : return true
+    return false
+}
+
+/// Configuration for `body_limit_middleware` and `body_limit_direct_middleware`.
++ class BodyLimitOptions {
+    /// Maximum accepted request body size in bytes; `0` disables the check.
+    + max_bytes: uint
+    /// HTTP status code returned when the limit is exceeded; defaults to `413`.
+    + status_code: u16 (413)
+    /// Response body sent when the limit is exceeded (ignored when `on_exceeded` is set).
+    + message: String ("Payload Too Large")
+    /// Optional custom handler invoked with `(req, max_bytes)` when the limit is exceeded (`Middleware` only).
+    + on_exceeded: ?atomic fn(http.Request, uint)(http.Response) (null)
+}
+
+/// Creates a per-route request body size limit middleware returning `413 Payload Too Large`
+/// when `Content-Length` or the received body exceeds `options.max_bytes`.
++ fn body_limit_middleware(options: BodyLimitOptions) Middleware {
+    let max_bytes = options.max_bytes
+    let status_code = options.status_code
+    let message = options.message
+    let on_exceeded = options.on_exceeded
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        if max_bytes > 0 {
+            let too_large = req.body.bytes > max_bytes
+            if !too_large {
+                let cl = trim_ascii_ws(req.header("content-length") ! "")
+                if cl.length > 0 {
+                    let declared = cl.to_string().to_uint() ! 0
+                    if declared > max_bytes : too_large = true
+                }
+            }
+            if too_large {
+                return isset(on_exceeded) ? on_exceeded(req, max_bytes) : http.Response.text(message, status_code)
+            }
+        }
+        return next(req)
+    }
+}
+
+/// Zero-copy `DirectMiddleware` request body size limiter for `http.DirectHandler`.
++ fn body_limit_direct_middleware(options: BodyLimitOptions) DirectMiddleware {
+    let max_bytes = options.max_bytes
+    let status_code = options.status_code
+    let message = options.message
+
+    return fn(req: &http.RequestView, res: http.ResponseWriter, next: http.DirectHandler) {
+        if max_bytes > 0 {
+            let too_large = req.body.length > max_bytes
+            if !too_large {
+                let cl = trim_ascii_ws(req.header_view("content-length") ! "")
+                if cl.length > 0 {
+                    let declared = cl.to_string().to_uint() ! 0
+                    if declared > max_bytes : too_large = true
+                }
+            }
+            if too_large {
+                res.send(message, status_code)
+                return
+            }
+        }
+        next(req, res)
+    }
+}
+
+/// Configuration for `timeout_middleware`.
++ class TimeoutOptions {
+    /// Maximum handler execution time in milliseconds before timing out; defaults to `30000`.
+    /// Setting `0` disables the timeout.
+    + timeout_ms: uint (30000)
+    /// HTTP status code returned on timeout (ignored when `on_timeout` is set); defaults to `504`.
+    + status_code: u16 (504)
+    /// Response body returned on timeout (ignored when `on_timeout` is set).
+    + message: String ("Gateway Timeout")
+    /// Optional custom timeout response builder.
+    + on_timeout: ?atomic fn(http.Request)(http.Response) (null)
+}
+
+/// Returns the cooperative `sync.CancelToken` attached to `req` by `timeout_middleware`,
+/// or `null` when `timeout_middleware` is not active.
+///
+/// Handlers can poll `token.is_cancelled()` or pass `token` to cancellable `valk.sync` / `valk.net` calls.
++ fn request_cancel(req: http.Request) ?sync.CancelToken {
+    return active_cancels.get(request_key(req)) ! null
+}
+
+class TimeoutResultBox {
+    res: ?http.Response (null)
+}
+
+fn run_with_timeout(
+    req: http.Request,
+    next: Handler,
+    cancel: sync.CancelToken,
+    box: TimeoutResultBox,
+    done: sync.Channel[bool]
+) {
+    let rkey = request_key(req)
+    let prev = active_cancels.get(rkey) ! null
+    active_cancels.set(rkey, cancel)
+    defer {
+        if isset(prev) : active_cancels.set(rkey, prev)
+        else : active_cancels.remove(rkey)
+        done.try_send(true) _
+    }
+    box.res = next(req)
+}
+
+/// Creates a request timeout middleware that races downstream execution against `options.timeout_ms`,
+/// exposes a cooperative `sync.CancelToken` via `request_cancel(req)`, cancels it on expiry, and
+/// responds with `504 Gateway Timeout` (or `on_timeout`) if the deadline elapses.
++ fn timeout_middleware(options: ?TimeoutOptions (null)) Middleware {
+    let opts = options ?? TimeoutOptions {}
+    let timeout_ms = opts.timeout_ms
+    let status_code = opts.status_code
+    let message = opts.message
+    let on_timeout = opts.on_timeout
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        if timeout_ms == 0 : return next(req)
+        let cancel = sync.CancelToken.new() ! return next(req)
+        let done = sync.Channel[bool].new(1) ! return next(req)
+        let box = TimeoutResultBox {}
+
+        co run_with_timeout(req, next, cancel, box, done)
+
+        let finished = done.recv(timeout_ms) ! false
+        if finished {
+            let r = box.res
+            if isset(r) : return r
+        }
+        cancel.cancel()
+        return isset(on_timeout) ? on_timeout(req) : http.Response.text(message, status_code)
+    }
+}
+
+/// Strategy used by `trailing_slash_middleware` and `trailing_slash_direct_middleware`.
++ enum TrailingSlashMode {
+    /// Redirects `/path/` to `/path` (preserving query string); leaves `/` unchanged.
+    strip_redirect
+    /// Redirects `/path` to `/path/` (preserving query string).
+    append_redirect
+    /// Rewrites `req.path` from `/path/` to `/path` in place without redirecting (`Middleware` only).
+    strip_rewrite
+    /// Rewrites `req.path` from `/path` to `/path/` in place without redirecting (`Middleware` only).
+    append_rewrite
+}
+
+/// Configuration for `trailing_slash_middleware` and `trailing_slash_direct_middleware`.
++ class TrailingSlashOptions {
+    /// Normalization mode; defaults to `TrailingSlashMode.strip_redirect`.
+    + mode: TrailingSlashMode (TrailingSlashMode.strip_redirect)
+    /// HTTP status code used for redirects; defaults to `308` (preserves HTTP method and body).
+    + redirect_status: u16 (308)
+    /// When true in append modes, skips paths whose last segment contains a `.` (such as `/style.css`).
+    + skip_extensions: bool (true)
+}
+
+/// Creates a middleware that normalizes trailing slashes via redirect or in-place path rewrite.
++ fn trailing_slash_middleware(options: ?TrailingSlashOptions (null)) Middleware {
+    let opts = options ?? TrailingSlashOptions {}
+    let mode = opts.mode
+    let status = opts.redirect_status
+    let skip_ext = opts.skip_extensions
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let p = req.path
+        if mode == TrailingSlashMode.strip_redirect || mode == TrailingSlashMode.strip_rewrite {
+            if p.bytes > 1 && p[p.bytes - 1] == '/' {
+                let target = strip_trailing_slashes(p)
+                if mode == TrailingSlashMode.strip_rewrite {
+                    req.path = target
+                    return next(req)
+                }
+                let loc = req.query_string.bytes > 0 ? (target + "?" + req.query_string) : target
+                if is_safe_redirect(loc) : return http.Response.redirect(loc, status)
+            }
+            return next(req)
+        }
+
+        // append_redirect / append_rewrite
+        if p.bytes > 0 && p[p.bytes - 1] != '/' && !(skip_ext && path_has_extension(p)) {
+            let target = p + "/"
+            if mode == TrailingSlashMode.append_rewrite {
+                req.path = target
+                return next(req)
+            }
+            let loc = req.query_string.bytes > 0 ? (target + "?" + req.query_string) : target
+            if is_safe_redirect(loc) : return http.Response.redirect(loc, status)
+        }
+        return next(req)
+    }
+}
+
+/// Zero-copy `DirectMiddleware` redirecting mismatched trailing slashes for `http.DirectHandler`.
+///
+/// Only redirect modes (`strip_redirect` / `append_redirect`) take effect because `RequestView` is read-only.
++ fn trailing_slash_direct_middleware(options: ?TrailingSlashOptions (null)) DirectMiddleware {
+    let opts = options ?? TrailingSlashOptions {}
+    let mode = opts.mode
+    let status = opts.redirect_status
+    let skip_ext = opts.skip_extensions
+
+    return fn(req: &http.RequestView, res: http.ResponseWriter, next: http.DirectHandler) {
+        let p = req.path
+        if mode == TrailingSlashMode.strip_redirect {
+            if p.length > 1 && p[p.length - 1] == '/' {
+                let target = strip_trailing_slashes(p)
+                let loc = req.query_string.length > 0 ? (target + "?" + req.query_string.to_string()) : target
+                if is_safe_redirect(loc) {
+                    let hdrs = http.Headers.new()
+                    hdrs.append("Location", loc)
+                    res.send("", status, "text/plain", hdrs)
+                    return
+                }
+            }
+        } else if mode == TrailingSlashMode.append_redirect {
+            if p.length > 0 && p[p.length - 1] != '/' && !(skip_ext && path_has_extension(p)) {
+                let target = p.to_string() + "/"
+                let loc = req.query_string.length > 0 ? (target + "?" + req.query_string.to_string()) : target
+                if is_safe_redirect(loc) {
+                    let hdrs = http.Headers.new()
+                    hdrs.append("Location", loc)
+                    res.send("", status, "text/plain", hdrs)
+                    return
+                }
+            }
+        }
+        next(req, res)
+    }
+}
+
+fn strip_trailing_slashes(path: local &[u8]) String {
+    let end = path.length
+    while end > 1 && path[end - 1] == '/' : end--
+    return path.view(0, end).to_string()
+}
+
+fn path_has_extension(path: local &[u8]) bool {
+    let i = path.length
+    while i > 0 {
+        i--
+        let ch = path[i]
+        if ch == '/' : return false
+        if ch == '.' : return i > 0 && path[i - 1] != '/'
+    }
+    return false
+}
+
+/// Configuration for `https_redirect_middleware` and `https_redirect_direct_middleware`.
++ class HttpsRedirectOptions {
+    /// Redirect HTTP status code; defaults to `308` (preserves HTTP method and body).
+    + status_code: u16 (308)
+    /// Trust proxy scheme/host headers (`X-Forwarded-Proto` / `Forwarded`); defaults to `true`.
+    + trust_proxy: bool (true)
+    /// Number of trusted reverse-proxy hops from the right; defaults to `1`.
+    + trusted_hops: uint (1)
+    /// Also parse RFC 7239 `Forwarded` headers; defaults to `false`.
+    + trust_forwarded: bool (false)
+    /// Optional allowlist of trusted proxy peer IPs.
+    + trusted_proxies: Array[String] (.{})
+    /// Optional allowlist of accepted `Host` values (prevents Host-header open redirects).
+    /// When empty, any syntactically valid `Host` header is used.
+    + allowed_hosts: Array[String] (.{})
+    /// Exact paths exempt from HTTPS redirect (for example `"/healthz"`).
+    + exempt_paths: Array[String] (.{})
+    /// Path prefixes exempt from HTTPS redirect (for example `"/.well-known/acme-challenge"`).
+    + exempt_prefixes: Array[String] (.{})
+}
+
+/// Creates a middleware redirecting plain HTTP requests to HTTPS, honoring proxy scheme headers
+/// (`X-Forwarded-Proto` / RFC 7239 `Forwarded`), `allowed_hosts`, and exempt paths.
++ fn https_redirect_middleware(options: ?HttpsRedirectOptions (null)) Middleware {
+    let opts = options ?? HttpsRedirectOptions {}
+    let status = opts.status_code
+    let trust_proxy = opts.trust_proxy
+    let trusted_hops = opts.trusted_hops
+    let trust_forwarded = opts.trust_forwarded
+    let trusted_proxies_joined = opts.trusted_proxies.join("\n")
+    let allowed_hosts_joined = opts.allowed_hosts.join("\n")
+    let exempt_joined = opts.exempt_paths.join("\n")
+    let exempt_prefixes_joined = opts.exempt_prefixes.join("\n")
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        if exempt_joined.bytes > 0 && joined_contains_exact(exempt_joined, req.path) : return next(req)
+        if exempt_prefixes_joined.bytes > 0 && joined_has_prefix_match(exempt_prefixes_joined, req.path) : return next(req)
+
+        let peer = req.peer_address.ip()
+        let trusted = trust_proxy && is_trusted_proxy_peer_joined(peer, trusted_proxies_joined)
+        let proto = trusted ? extract_client_proto_req(req, trusted_hops, trust_forwarded) : "http"
+        if proto == "https" : return next(req)
+
+        let host = trusted ? extract_forwarded_host_req(req, trusted_hops, trust_forwarded) : ""
+        if host.bytes == 0 : host = trim_ascii_ws(req.header("host") ! "").to_string()
+        if !is_valid_redirect_host(host, allowed_hosts_joined) : return http.Response.text("Bad Request", 400)
+
+        let loc = "https://" + host + req.path + (req.query_string.bytes > 0 ? ("?" + req.query_string) : "")
+        return http.Response.redirect(loc, status)
+    }
+}
+
+/// Zero-copy `DirectMiddleware` redirecting plain HTTP requests to HTTPS for `http.DirectHandler`.
++ fn https_redirect_direct_middleware(options: ?HttpsRedirectOptions (null)) DirectMiddleware {
+    let opts = options ?? HttpsRedirectOptions {}
+    let status = opts.status_code
+    let trust_proxy = opts.trust_proxy
+    let trusted_hops = opts.trusted_hops
+    let trust_forwarded = opts.trust_forwarded
+    let trusted_proxies_joined = opts.trusted_proxies.join("\n")
+    let allowed_hosts_joined = opts.allowed_hosts.join("\n")
+    let exempt_joined = opts.exempt_paths.join("\n")
+    let exempt_prefixes_joined = opts.exempt_prefixes.join("\n")
+
+    return fn(req: &http.RequestView, res: http.ResponseWriter, next: http.DirectHandler) {
+        if exempt_joined.bytes > 0 && joined_contains_exact(exempt_joined, req.path) {
+            next(req, res)
+            return
+        }
+        if exempt_prefixes_joined.bytes > 0 && joined_has_prefix_match(exempt_prefixes_joined, req.path) {
+            next(req, res)
+            return
+        }
+
+        let peer = req.peer_address.ip()
+        let trusted = trust_proxy && is_trusted_proxy_peer_joined(peer, trusted_proxies_joined)
+        let proto = trusted ? extract_client_proto_req_view(req, trusted_hops, trust_forwarded) : "http"
+        if proto == "https" {
+            next(req, res)
+            return
+        }
+
+        let host = trusted ? extract_forwarded_host_req_view(req, trusted_hops, trust_forwarded) : ""
+        if host.bytes == 0 : host = trim_ascii_ws(req.header_view("host") ! "").to_string()
+        if !is_valid_redirect_host(host, allowed_hosts_joined) {
+            res.send("Bad Request", 400)
+            return
+        }
+
+        let qs = req.query_string.length > 0 ? ("?" + req.query_string.to_string()) : ""
+        let loc = "https://" + host + req.path.to_string() + qs
+        let hdrs = http.Headers.new()
+        hdrs.append("Location", loc)
+        res.send("", status, "text/plain", hdrs)
+    }
+}
+
+fn is_valid_redirect_host(host: local &[u8], allowed_hosts_joined: local &[u8]) bool {
+    if host.length == 0 : return false
+    let i: uint = 0
+    while i < host.length {
+        let ch = host[i++]
+        if ch <= 0x20 || ch >= 0x7f || ch == '/' || ch == '\\' || ch == '@' || ch == '?' || ch == '#' {
+            return false
+        }
+    }
+    if allowed_hosts_joined.length > 0 {
+        return joined_contains_ignore_case(allowed_hosts_joined, host)
+    }
+    return true
 }

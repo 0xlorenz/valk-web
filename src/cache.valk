@@ -1,0 +1,234 @@
+use valk.crypto
+use valk.http
+use valk.io
+use valk.time
+
+/// Exact byte length of a strong ETag produced by `etag` / `etag_in` (`"` + 22 base64url chars + `"`).
++ value ETAG_STRONG_SIZE (24)
+/// Exact byte length of a weak ETag produced by `etag` / `etag_in` (`W/"` + 22 base64url chars + `"`).
++ value ETAG_WEAK_SIZE (26)
+
+/// Computes a strong (`"..."`) or weak (`W/"..."`) ETag from `data` using a 128-bit SHA-256 digest.
++ fn etag(data: local &[u8], weak: bool (false)) String {
+    let buf: [u8 x 26] = { 0... }
+    let n = etag_in(data, &buf, weak)
+    return (&buf[0 .. n]).to_string()
+}
+
+/// Writes a strong or weak ETag for `data` directly into `out` without allocating, returning bytes written.
+///
+/// `out` must hold at least `ETAG_WEAK_SIZE` (26) bytes when `weak` is true, or `ETAG_STRONG_SIZE` (24) bytes.
++ fn etag_in(data: local &[u8], out: local mut &[u8], weak: bool (false)) uint {
+    let needed: uint = weak ? ETAG_WEAK_SIZE : ETAG_STRONG_SIZE
+    if out.length < needed : panic("etag_in: output buffer too small")
+    let digest: [u8 x 32] = { 0... }
+    crypto.hash_in(data, crypto.HashAlgorithm.sha256, &digest)
+    let pos: uint = 0
+    if weak {
+        out[0] = 'W'
+        out[1] = '/'
+        pos = 2
+    }
+    out[pos] = '"'
+    pos++
+    let b64_len = base64url_encode_in(&digest[0 .. 16], out.view(pos, out.length - pos))
+    pos += b64_len
+    out[pos] = '"'
+    return pos + 1
+}
+
+/// Writes a strong or weak ETag for `data` to `out`, returning the bytes written.
++ fn etag_into(data: local &[u8], out: io.Writer, weak: bool (false)) uint !io.IoError {
+    let buf: [u8 x 26] = { 0... }
+    let n = etag_in(data, &buf, weak)
+    io.write_all(out, &buf[0 .. n]) !>
+    return n
+}
+
+/// Evaluates an RFC 9110 `If-None-Match` or `If-Match` header against `current_etag`.
+///
+/// Supports `*`, comma-separated entity-tag lists (including quoted strings containing commas),
+/// and RFC 9110 §8.8.3.2 weak (`weak_comparison: true`, for `If-None-Match`) vs strong
+/// (`weak_comparison: false`, for `If-Match`) comparison rules.
++ fn etag_matches(header: local &[u8], current_etag: local &[u8], weak_comparison: bool (true)) bool {
+    let hdr = trim_ascii_ws(header)
+    let cur = trim_ascii_ws(current_etag)
+    if hdr.length == 0 || cur.length == 0 : return false
+    if hdr.equals("*") : return true
+
+    let cur_weak, cur_opaque = parse_etag_slice(cur)
+    if cur_opaque.length == 0 : return false
+    if !weak_comparison && cur_weak : return false
+
+    let pos: uint = 0
+    let len = hdr.length
+    while pos < len {
+        while pos < len && (hdr[pos] == ' ' || hdr[pos] == '\t' || hdr[pos] == ',') : pos++
+        if pos >= len : break
+
+        let item_start = pos
+        let in_quotes = false
+        while pos < len {
+            let ch = hdr[pos]
+            if ch == '"' : in_quotes = !in_quotes
+            else if ch == ',' && !in_quotes : break
+            pos++
+        }
+        let item = trim_ascii_ws(hdr.view(item_start, pos - item_start))
+        if item.equals("*") : return true
+        let item_weak, item_opaque = parse_etag_slice(item)
+        if item_opaque.length == 0 : continue
+        if !weak_comparison && item_weak : continue
+        if item_opaque.length == cur_opaque.length && item_opaque.equals(cur_opaque) {
+            return true
+        }
+    }
+    return false
+}
+
+// Parses `"opaque"` or `W/"opaque"` into `(is_weak, quoted_slice_including_quotes)`.
+fn parse_etag_slice(tag: local &[u8]) (bool, local &[u8]) {
+    let s = trim_ascii_ws(tag)
+    let is_weak = false
+    if s.length >= 2 && s[0] == 'W' && s[1] == '/' {
+        is_weak = true
+        s = s.view(2, s.length - 2)
+    }
+    if s.length < 2 || s[0] != '"' || s[s.length - 1] != '"' : return (false, "")
+    return (is_weak, s)
+}
+
+/// Evaluates `If-None-Match` and `If-Modified-Since` on `req` per RFC 9110 §13.
+///
+/// Returns `true` when the client's cached representation is still current (respond `304 Not Modified`).
++ fn is_not_modified(req: http.Request, current_etag: local &[u8] (""), last_modified: ?time.DateTime (null)) bool {
+    let inm = req.header("if-none-match") ! ""
+    let ims = req.header("if-modified-since") ! ""
+    return eval_not_modified(inm, ims, current_etag, last_modified)
+}
+
+/// Zero-copy-header variant of `is_not_modified` for `http.RequestView`.
++ fn is_not_modified_view(req: &http.RequestView, current_etag: local &[u8] (""), last_modified: ?time.DateTime (null)) bool {
+    let inm = req.header_view("if-none-match") ! ""
+    let ims = req.header_view("if-modified-since") ! ""
+    return eval_not_modified(inm, ims, current_etag, last_modified)
+}
+
+fn eval_not_modified(inm: local &[u8], ims: local &[u8], current_etag: local &[u8], last_modified: ?time.DateTime) bool {
+    let inm_t = trim_ascii_ws(inm)
+    if inm_t.length > 0 {
+        if current_etag.length == 0 : return false
+        return etag_matches(inm_t, current_etag, true)
+    }
+    let ims_t = trim_ascii_ws(ims)
+    if ims_t.length > 0 && isset(last_modified) {
+        let since = http.parse_date(ims_t) ! return false
+        return last_modified.unix_seconds() <= since.unix_seconds()
+    }
+    return false
+}
+
+/// Evaluates `If-Match` and `If-Unmodified-Since` on `req` per RFC 9110 §13.
+///
+/// Returns `true` when a precondition fails and the server should respond with `412 Precondition Failed`.
++ fn precondition_failed(req: http.Request, current_etag: local &[u8] (""), last_modified: ?time.DateTime (null)) bool {
+    let im = req.header("if-match") ! ""
+    let ius = req.header("if-unmodified-since") ! ""
+    return eval_precondition_failed(im, ius, current_etag, last_modified)
+}
+
+/// Zero-copy-header variant of `precondition_failed` for `http.RequestView`.
++ fn precondition_failed_view(req: &http.RequestView, current_etag: local &[u8] (""), last_modified: ?time.DateTime (null)) bool {
+    let im = req.header_view("if-match") ! ""
+    let ius = req.header_view("if-unmodified-since") ! ""
+    return eval_precondition_failed(im, ius, current_etag, last_modified)
+}
+
+fn eval_precondition_failed(im: local &[u8], ius: local &[u8], current_etag: local &[u8], last_modified: ?time.DateTime) bool {
+    let im_t = trim_ascii_ws(im)
+    if im_t.length > 0 {
+        if current_etag.length == 0 : return true
+        return !etag_matches(im_t, current_etag, false)
+    }
+    let ius_t = trim_ascii_ws(ius)
+    if ius_t.length > 0 && isset(last_modified) {
+        let unmodified = http.parse_date(ius_t) ! return false
+        return last_modified.unix_seconds() > unmodified.unix_seconds()
+    }
+    return false
+}
+
+/// Configuration for `etag_middleware`.
++ class EtagOptions {
+    /// Emit weak ETags (`W/"..."`) instead of strong ETags; defaults to `false`.
+    + weak: bool (false)
+    /// Minimum response body size in bytes to hash; `0` hashes all non-empty bodies.
+    + min_bytes: uint (0)
+    /// Optional predicate returning `true` to skip automatic ETag generation for a request.
+    + skip_fn: ?atomic fn(http.Request)(bool) (null)
+}
+
+/// Creates a middleware that computes `ETag` on `200 OK` `GET`/`HEAD` responses (when not
+/// already set by the handler) and responds with `304 Not Modified` on matching `If-None-Match`
+/// or `If-Modified-Since` conditional headers.
++ fn etag_middleware(options: ?EtagOptions (null)) Middleware {
+    let opts = options ?? EtagOptions {}
+    let weak = opts.weak
+    let min_bytes = opts.min_bytes
+    let skip_fn = opts.skip_fn
+
+    return fn(req: http.Request, next: Handler) http.Response {
+        let res = next(req)
+        if !req.method.equals_ignore_ascii_case("GET") && !req.method.equals_ignore_ascii_case("HEAD") {
+            return res
+        }
+        if res.status != 200 : return res
+        if isset(skip_fn) && skip_fn(req) : return res
+
+        let tag = res.headers.get("etag") ! ""
+        if tag.bytes == 0 && res.body.bytes > 0 && res.body.bytes >= min_bytes {
+            tag = etag(res.body, weak)
+            res.headers.set("ETag", tag)
+        }
+        return maybe_not_modified_response(req, res, tag)
+    }
+}
+
+/// Creates a middleware that evaluates `If-None-Match` and `If-Modified-Since` against `ETag`
+/// and `Last-Modified` headers already set by downstream handlers, turning fresh `200 OK`
+/// `GET`/`HEAD` responses into `304 Not Modified`.
++ fn conditional_middleware() Middleware {
+    return fn(req: http.Request, next: Handler) http.Response {
+        let res = next(req)
+        if !req.method.equals_ignore_ascii_case("GET") && !req.method.equals_ignore_ascii_case("HEAD") {
+            return res
+        }
+        if res.status != 200 : return res
+        let tag = res.headers.get("etag") ! ""
+        return maybe_not_modified_response(req, res, tag)
+    }
+}
+
+fn maybe_not_modified_response(req: http.Request, res: http.Response, tag: String) http.Response {
+    let lm_hdr = res.headers.get("last-modified") ! ""
+    let lm: ?time.DateTime = lm_hdr.bytes > 0 ? (http.parse_date(lm_hdr) ! null) : null
+    if tag.bytes == 0 && !isset(lm) : return res
+    if !is_not_modified(req, tag, lm) : return res
+
+    // Build a 304 Not Modified preserving RFC 9110 required cache headers
+    let hdrs = http.Headers.new()
+    copy_header_all(res.headers, hdrs, "etag", "ETag")
+    copy_header_all(res.headers, hdrs, "cache-control", "Cache-Control")
+    copy_header_all(res.headers, hdrs, "vary", "Vary")
+    copy_header_all(res.headers, hdrs, "expires", "Expires")
+    copy_header_all(res.headers, hdrs, "last-modified", "Last-Modified")
+    copy_header_all(res.headers, hdrs, "date", "Date")
+    copy_header_all(res.headers, hdrs, "content-location", "Content-Location")
+    return http.Response.empty(304, hdrs)
+}
+
+fn copy_header_all(from: http.Headers, to: http.Headers, lookup: local &[u8], canonical: String) {
+    each from.get_all(lookup) as val {
+        to.append(canonical, val)
+    }
+}

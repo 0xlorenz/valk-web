@@ -1,0 +1,182 @@
+use web
+use valk.http
+use valk.time
+
+test "Cache: etag, etag_in, etag_into, and etag_matches RFC 9110 rules" {
+    let strong = web.etag("hello world")
+    assert(strong.bytes == web.ETAG_STRONG_SIZE)
+    assert(strong.starts_with("\"") && strong.ends_with("\""))
+    assert(strong == web.etag("hello world"))
+    assert(strong != web.etag("hello world!"))
+
+    let weak = web.etag("hello world", true)
+    assert(weak.bytes == web.ETAG_WEAK_SIZE)
+    assert(weak.starts_with("W/\"") && weak.ends_with("\""))
+
+    let buf: [u8 x 32] = { 0... }
+    let n1 = web.etag_in("hello world", &buf)
+    assert(n1 == web.ETAG_STRONG_SIZE)
+    assert((&buf[0 .. n1]).to_string() == strong)
+
+    let bb = ByteBuffer.new(32)
+    let n2 = web.etag_into("hello world", bb, true) !!
+    assert(n2 == web.ETAG_WEAK_SIZE)
+    assert(bb.into_string() == weak)
+
+    // Weak comparison (If-None-Match)
+    assert(web.etag_matches(strong, strong, true))
+    assert(web.etag_matches(weak, strong, true))
+    assert(web.etag_matches(strong, weak, true))
+    assert(web.etag_matches("*", strong, true))
+    assert(web.etag_matches("\"other\", " + weak + ", \"z\"", strong, true))
+    assert(web.etag_matches("\"a,b\", \"c\"", "\"a,b\"", true))
+    assert(!web.etag_matches("\"other\"", strong, true))
+    assert(!web.etag_matches("unquoted", "\"unquoted\"", true))
+
+    // Strong comparison (If-Match) rejects weak ETags on either side
+    assert(web.etag_matches(strong, strong, false))
+    assert(!web.etag_matches(weak, strong, false))
+    assert(!web.etag_matches(strong, weak, false))
+    assert(web.etag_matches("*", strong, false))
+}
+
+test "Cache HTTP: etag_middleware, conditional_middleware, 304 Not Modified, and 412 Precondition Failed" {
+    let port: u16 = 19852
+    let fixed_dt = time.DateTime.from_unix_seconds(1700000000) !!
+    let fixed_lm = http.format_date(fixed_dt)
+
+    let auto_h = web.apply(web.etag_middleware(), fn(req: http.Request) http.Response {
+        let _ = req
+        let res = http.Response.text("dynamic-body-payload")
+        res.headers.set("Cache-Control", "public, max-age=60")
+        res.headers.set("Vary", "Accept-Encoding")
+        return res
+    })
+    let weak_h = web.apply(web.etag_middleware(web.EtagOptions { weak: true, min_bytes: 5 }), fn(req: http.Request) http.Response {
+        let _ = req
+        return http.Response.text("123456")
+    })
+    let short_h = web.apply(web.etag_middleware(web.EtagOptions { min_bytes: 50 }), fn(req: http.Request) http.Response {
+        let _ = req
+        return http.Response.text("tiny")
+    })
+    let cond_h = web.apply(web.conditional_middleware(), fn(req: http.Request) http.Response {
+        let _ = req
+        let res = http.Response.text("dated-resource")
+        res.headers.set("Last-Modified", fixed_lm)
+        return res
+    })
+
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        if req.path == "/auto" : return auto_h(req)
+        if req.path == "/weak" : return weak_h(req)
+        if req.path == "/short" : return short_h(req)
+        if req.path == "/cond" : return cond_h(req)
+        if req.path == "/item" {
+            let dt = time.DateTime.from_unix_seconds(1700000000) !!
+            if web.precondition_failed(req, "\"v2\"", dt) {
+                return http.Response.text("Precondition Failed", 412)
+            }
+            return http.Response.text("updated")
+        }
+        return http.Response.text("Not Found", 404)
+    })
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let client = http.Client.new()
+    let base = "http://127.0.0.1:" + port
+
+    // 1. First GET receives ETag
+    let r1 = client.get(base + "/auto") !!
+    assert(r1.status == 200)
+    assert(r1.body == "dynamic-body-payload")
+    let tag = r1.headers.get("etag") ! ""
+    assert(tag == web.etag("dynamic-body-payload"))
+
+    // 2. Second GET with matching If-None-Match gets 304 and preserves cache headers
+    let r2 = client.get(base + "/auto", http.Options {
+        headers: http.Headers { "If-None-Match" => tag }
+    }) !!
+    assert(r2.status == 304)
+    assert(r2.body == "")
+    assert((r2.headers.get("etag") ! "") == tag)
+    assert((r2.headers.get("cache-control") ! "") == "public, max-age=60")
+    assert((r2.headers.get("vary") ! "") == "Accept-Encoding")
+
+    // 3. Mismatched If-None-Match gets 200
+    let r3 = client.get(base + "/auto", http.Options {
+        headers: http.Headers { "If-None-Match" => "\"stale\"" }
+    }) !!
+    assert(r3.status == 200)
+    assert(r3.body == "dynamic-body-payload")
+
+    // 4. Weak ETag & min_bytes threshold
+    let rw = client.get(base + "/weak") !!
+    assert((rw.headers.get("etag") ! "").starts_with("W/\""))
+    let rs = client.get(base + "/short") !!
+    assert(!rs.headers.has("etag"))
+
+    // 5. Last-Modified conditional_middleware -> 304 when unmodified, 200 when older date
+    let rlm304 = client.get(base + "/cond", http.Options {
+        headers: http.Headers { "If-Modified-Since" => fixed_lm }
+    }) !!
+    assert(rlm304.status == 304)
+    let older_dt = time.DateTime.from_unix_seconds(1600000000) !!
+    let rlm200 = client.get(base + "/cond", http.Options {
+        headers: http.Headers { "If-Modified-Since" => http.format_date(older_dt) }
+    }) !!
+    assert(rlm200.status == 200)
+
+    // 6. If-Match / If-Unmodified-Since precondition checks
+    let rp_fail = client.put(base + "/item", "body", http.Options {
+        headers: http.Headers { "If-Match" => "\"v1\"" }
+    }) !!
+    assert(rp_fail.status == 412)
+    let rp_weak = client.put(base + "/item", "body", http.Options {
+        headers: http.Headers { "If-Match" => "W/\"v2\"" }
+    }) !!
+    assert(rp_weak.status == 412)
+    let rp_ok = client.put(base + "/item", "body", http.Options {
+        headers: http.Headers { "If-Match" => "\"v2\"" }
+    }) !!
+    assert(rp_ok.status == 200)
+    let rpu_fail = client.put(base + "/item", "body", http.Options {
+        headers: http.Headers { "If-Unmodified-Since" => http.format_date(older_dt) }
+    }) !!
+    assert(rpu_fail.status == 412)
+
+    client.close()
+    server.shutdown()
+    await running !!
+
+    // DirectHandler _view conditional helpers
+    let port2: u16 = 19853
+    let dserver = http.Server.new("127.0.0.1", port2, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        if web.is_not_modified_view(req, "\"direct-v1\"") {
+            res.send("", 304)
+            return
+        }
+        if web.precondition_failed_view(req, "\"direct-v1\"") {
+            res.send("stale", 412)
+            return
+        }
+        res.send("fresh")
+    })
+    let running2 = co dserver.start(1)
+    wait_for_port(port2)
+
+    let c2 = http.Client.new()
+    let d1 = c2.get("http://127.0.0.1:" + port2 + "/", http.Options {
+        headers: http.Headers { "If-None-Match" => "\"direct-v1\"" }
+    }) !!
+    assert(d1.status == 304)
+    let d2 = c2.get("http://127.0.0.1:" + port2 + "/", http.Options {
+        headers: http.Headers { "If-Match" => "\"wrong\"" }
+    }) !!
+    assert(d2.status == 412)
+
+    c2.close()
+    dserver.shutdown()
+    await running2 !!
+}

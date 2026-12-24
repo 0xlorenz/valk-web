@@ -1,8 +1,10 @@
 use web
+use valk.compress
 use valk.core
 use valk.crypto
 use valk.http
 use valk.sync
+use valk.time
 
 class LogCaptureState {
     entries: Array[String] (.{})
@@ -331,6 +333,360 @@ test "Concurrency HTTP: 4-worker server with sharded RateLimiter, sessions, CSRF
     assert(store.count() == 24)
     assert(limiter.count() == 24)
 
+    server.shutdown()
+    await running !!
+}
+
+test "Middleware HTTP: Pipeline, middleware_if, and middleware_for_prefix" {
+    let port: u16 = 19860
+    let tag_mw = fn(label: String) web.Middleware {
+        return fn(req: http.Request, next: web.Handler) http.Response {
+            let res = next(req)
+            let prev = res.headers.get("x-trace") ! ""
+            res.headers.set("X-Trace", prev.bytes > 0 ? (label + ">" + prev) : label)
+            return res
+        }
+    }
+
+    let handler = web.Pipeline.new()
+        .add(tag_mw("outer"))
+        .add_prefix("/api", tag_mw("api"))
+        .add_if(fn(req: http.Request) bool { return req.method == "POST" }, tag_mw("post"))
+        .build(fn(req: http.Request) http.Response {
+            return http.Response.text(req.path)
+        })
+
+    let server = http.Server.new("127.0.0.1", port, handler)
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    // /api/users GET -> outer + api
+    let r1 = http.get(base + "/api/users") !!
+    assert((r1.headers.get("x-trace") ! "") == "outer>api")
+    // /api POST -> outer + api + post
+    let r2 = http.post(base + "/api", "") !!
+    assert((r2.headers.get("x-trace") ! "") == "outer>api>post")
+    // /apiv2 must NOT match /api segment boundary
+    let r3 = http.get(base + "/apiv2") !!
+    assert((r3.headers.get("x-trace") ! "") == "outer")
+
+    server.shutdown()
+    await running !!
+}
+
+test "Middleware HTTP: compress_middleware (zstd, gzip, deflate, Vary, ETag weakening, skips)" {
+    let port: u16 = 19861
+    let big_bb = ByteBuffer.new(2048)
+    let i: uint = 0
+    while i < 64 {
+        big_bb.write("valk-web-compression-test-line-")
+        i++
+    }
+    let big_payload = big_bb.into_string()
+
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        if req.path == "/small" : return http.Response.text("tiny")
+        if req.path == "/binary" : return http.Response.new(big_payload, 200, "image/png")
+        if req.path == "/notransform" {
+            let r = http.Response.text(big_payload)
+            r.set_header("Cache-Control", "public, no-transform")
+            return r
+        }
+        let r = http.Response.text(big_payload)
+        r.set_header("ETag", "\"strong-tag\"")
+        return r
+    })
+    server.add_middleware(web.compress_middleware(web.CompressOptions { min_bytes: 256 }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    // gzip
+    let rgz = http.get(base + "/data", http.Options {
+        headers: http.Headers { "Accept-Encoding" => "gzip" }
+    }) !!
+    assert(rgz.status == 200)
+    assert((rgz.headers.get("content-encoding") ! "") == "gzip")
+    assert((rgz.headers.get("vary") ! "").contains("Accept-Encoding"))
+    assert((rgz.headers.get("etag") ! "") == "W/\"strong-tag\"")
+    assert(rgz.body.bytes < big_payload.bytes)
+    assert(compress.gunzip(rgz.body) !! == big_payload)
+
+    // zstd preferred over gzip
+    let rz = http.get(base + "/data", http.Options {
+        headers: http.Headers { "Accept-Encoding" => "gzip, zstd" }
+    }) !!
+    assert((rz.headers.get("content-encoding") ! "") == "zstd")
+    assert(compress.unzstd(rz.body) !! == big_payload)
+
+    // deflate (RFC 9110 zlib wrapper)
+    let rdf = http.get(base + "/data", http.Options {
+        headers: http.Headers { "Accept-Encoding" => "deflate" }
+    }) !!
+    assert((rdf.headers.get("content-encoding") ! "") == "deflate")
+    assert(compress.unzlib(rdf.body) !! == big_payload)
+
+    // Small, binary, and no-transform responses are not compressed
+    let rs = http.get(base + "/small", http.Options {
+        headers: http.Headers { "Accept-Encoding" => "gzip" }
+    }) !!
+    assert(!rs.headers.has("content-encoding"))
+    let rb = http.get(base + "/binary", http.Options {
+        headers: http.Headers { "Accept-Encoding" => "gzip" }
+    }) !!
+    assert(!rb.headers.has("content-encoding"))
+    let rnt = http.get(base + "/notransform", http.Options {
+        headers: http.Headers { "Accept-Encoding" => "gzip" }
+    }) !!
+    assert(!rnt.headers.has("content-encoding"))
+
+    server.shutdown()
+    await running !!
+}
+
+test "Middleware HTTP: body_limit_middleware and body_limit_direct_middleware" {
+    let port: u16 = 19862
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        return http.Response.text("len=" + req.body.bytes)
+    })
+    server.add_middleware(web.body_limit_middleware(web.BodyLimitOptions { max_bytes: 10 }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let ok = http.post(base + "/", "1234567890") !!
+    assert(ok.status == 200 && ok.body == "len=10")
+    let big = http.post(base + "/", "12345678901") !!
+    assert(big.status == 413)
+
+    server.shutdown()
+    await running !!
+
+    // DirectHandler version
+    let port2: u16 = 19863
+    let dh = web.DirectPipeline.new()
+        .add(web.body_limit_direct_middleware(web.BodyLimitOptions { max_bytes: 5 }))
+        .build(fn(req: &http.RequestView, res: http.ResponseWriter) {
+            res.send("ok:" + req.body.length)
+        })
+    let s2 = http.Server.new("127.0.0.1", port2, dh)
+    let run2 = co s2.start(1)
+    wait_for_port(port2)
+
+    let d_ok = http.post("http://127.0.0.1:" + port2 + "/", "12345") !!
+    assert(d_ok.status == 200 && d_ok.body == "ok:5")
+    let d_big = http.post("http://127.0.0.1:" + port2 + "/", "123456") !!
+    assert(d_big.status == 413)
+
+    s2.shutdown()
+    await run2 !!
+}
+
+test "Middleware HTTP: timeout_middleware and request_cancel" {
+    let port: u16 = 19864
+    let cancelled_ch = sync.Channel[bool].new(2) !!
+
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        if req.path == "/fast" : return http.Response.text("fast-ok")
+        let tok = web.request_cancel(req)
+        if isset(tok) {
+            tok.wait(500)
+            cancelled_ch.try_send(tok.is_cancelled()) _
+        } else {
+            time.sleep_ms(200)
+        }
+        return http.Response.text("too-late")
+    })
+    server.add_middleware(web.timeout_middleware(web.TimeoutOptions { timeout_ms: 60 }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let r_fast = http.get(base + "/fast") !!
+    assert(r_fast.status == 200 && r_fast.body == "fast-ok")
+
+    let r_slow = http.get(base + "/slow") !!
+    assert(r_slow.status == 504)
+    let was_cancelled = cancelled_ch.recv(500) ! false
+    assert(was_cancelled)
+
+    server.shutdown()
+    await running !!
+}
+
+test "Middleware HTTP: trailing_slash_middleware and trailing_slash_direct_middleware" {
+    let port: u16 = 19865
+    let echo: web.Handler = fn(req: http.Request) http.Response {
+        return http.Response.text(req.path)
+    }
+
+    // Strip redirect server
+    let s1 = http.Server.new("127.0.0.1", port, echo)
+    s1.add_middleware(web.trailing_slash_middleware(web.TrailingSlashOptions {
+        mode: web.TrailingSlashMode.strip_redirect
+        redirect_status: 308
+    }))
+    let run1 = co s1.start(1)
+    wait_for_port(port)
+
+    let base1 = "http://127.0.0.1:" + port
+    // Root "/" untouched
+    let r_root = http.get(base1 + "/", http.Options { follow_redirects: false }) !!
+    assert(r_root.status == 200 && r_root.body == "/")
+    // Trailing slash redirected with query string preserved
+    let r_strip = http.get(base1 + "/users/?page=2", http.Options { follow_redirects: false }) !!
+    assert(r_strip.status == 308 && (r_strip.headers.get("location") ! "") == "/users?page=2")
+    // Open-redirect guard: "//evil.com/" must NOT redirect to "//evil.com"
+    let r_evil = http.get(base1 + "//evil.com/", http.Options { follow_redirects: false }) !!
+    assert(r_evil.status == 200)
+
+    s1.shutdown()
+    await run1 !!
+
+    // Append redirect + skip_extensions + DirectMiddleware
+    let port2: u16 = 19866
+    let s2 = http.Server.new("127.0.0.1", port2, echo)
+    s2.add_middleware(web.trailing_slash_middleware(web.TrailingSlashOptions {
+        mode: web.TrailingSlashMode.append_redirect
+        skip_extensions: true
+    }))
+    let run2 = co s2.start(1)
+    wait_for_port(port2)
+
+    let base2 = "http://127.0.0.1:" + port2
+    let r_app = http.get(base2 + "/docs?v=1", http.Options { follow_redirects: false }) !!
+    assert(r_app.status == 308 && (r_app.headers.get("location") ! "") == "/docs/?v=1")
+    // File extension skipped
+    let r_ext = http.get(base2 + "/app.css", http.Options { follow_redirects: false }) !!
+    assert(r_ext.status == 200 && r_ext.body == "/app.css")
+
+    s2.shutdown()
+    await run2 !!
+
+    // In-place strip_rewrite + trailing_slash_direct_middleware
+    let port3: u16 = 19869
+    let s3 = http.Server.new("127.0.0.1", port3, echo)
+    s3.add_middleware(web.trailing_slash_middleware(web.TrailingSlashOptions {
+        mode: web.TrailingSlashMode.strip_rewrite
+    }))
+    let run3 = co s3.start(1)
+    wait_for_port(port3)
+    let r_rw = http.get("http://127.0.0.1:" + port3 + "/items/") !!
+    assert(r_rw.status == 200 && r_rw.body == "/items")
+    s3.shutdown()
+    await run3 !!
+
+    let port4: u16 = 19870
+    let dh_ts = web.DirectPipeline.new()
+        .add(web.trailing_slash_direct_middleware(web.TrailingSlashOptions {
+            mode: web.TrailingSlashMode.strip_redirect
+        }))
+        .add(web.https_redirect_direct_middleware(web.HttpsRedirectOptions {
+            trust_proxy: true
+            allowed_hosts: .{ "direct.example.com" }
+        }))
+        .build(fn(req: &http.RequestView, res: http.ResponseWriter) {
+            res.send(req.path.to_string())
+        })
+    let s4 = http.Server.new("127.0.0.1", port4, dh_ts)
+    let run4 = co s4.start(1)
+    wait_for_port(port4)
+    let r_dts = http.get("http://127.0.0.1:" + port4 + "/sub/", http.Options { follow_redirects: false }) !!
+    assert(r_dts.status == 308 && (r_dts.headers.get("location") ! "") == "/sub")
+    let r_dhttps = http.get("http://127.0.0.1:" + port4 + "/sub", http.Options {
+        follow_redirects: false
+        headers: http.Headers { "X-Forwarded-Host" => "direct.example.com" }
+    }) !!
+    assert(r_dhttps.status == 308 && (r_dhttps.headers.get("location") ! "") == "https://direct.example.com/sub")
+    let r_dok = http.get("http://127.0.0.1:" + port4 + "/sub", http.Options {
+        follow_redirects: false
+        headers: http.Headers { "X-Forwarded-Proto" => "https" }
+    }) !!
+    assert(r_dok.status == 200 && r_dok.body == "/sub")
+    s4.shutdown()
+    await run4 !!
+}
+
+test "Middleware HTTP: https_redirect_middleware and RFC 7239 Forwarded / trusted_proxies" {
+    let port: u16 = 19867
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let ip_opts = web.ClientIpOptions {
+            trust_proxy: true
+            trusted_hops: 1
+            trust_forwarded: true
+            trusted_proxies: .{ "127.0.0.1" }
+        }
+        let ip = web.client_ip(req, ip_opts)
+        let proto = web.client_proto(req, ip_opts)
+        let host = web.client_host(req, ip_opts)
+        return http.Response.text(ip + "|" + proto + "|" + host)
+    })
+    server.add_middleware(web.https_redirect_middleware(web.HttpsRedirectOptions {
+        trust_proxy: true
+        trust_forwarded: true
+        trusted_proxies: .{ "127.0.0.1" }
+        allowed_hosts: .{ "app.example.com" }
+        exempt_paths: .{ "/healthz" }
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    // Plain HTTP with allowed X-Forwarded-Host -> 308 redirect to https://
+    let r_redir = http.get(base + "/login?next=%2F", http.Options {
+        follow_redirects: false
+        headers: http.Headers { "X-Forwarded-Host" => "app.example.com" }
+    }) !!
+    assert(r_redir.status == 308)
+    assert((r_redir.headers.get("location") ! "") == "https://app.example.com/login?next=%2F")
+
+    // Disallowed Host rejected with 400 (prevents Host-header open redirect)
+    let r_bad_host = http.get(base + "/login", http.Options {
+        follow_redirects: false
+        headers: http.Headers { "X-Forwarded-Host" => "evil.example.com" }
+    }) !!
+    assert(r_bad_host.status == 400)
+
+    // Exempt path bypasses HTTPS redirect
+    let r_health = http.get(base + "/healthz", http.Options {
+        follow_redirects: false
+        headers: http.Headers { "X-Forwarded-Host" => "app.example.com" }
+    }) !!
+    assert(r_health.status == 200)
+
+    // RFC 7239 Forwarded with proto=https, IPv6 for=, host= passes through and extracts metadata
+    let r_fwd = http.get(base + "/info", http.Options {
+        follow_redirects: false
+        headers: http.Headers {
+            "Forwarded" => "for=198.51.100.1;proto=http, for=\"[2001:db8::9]:8080\";proto=https;host=app.example.com"
+        }
+    }) !!
+    assert(r_fwd.status == 200)
+    assert(r_fwd.body == "2001:db8::9|https|app.example.com")
+
+    // Untrusted peer (not in trusted_proxies) ignores proxy headers
+    let port2: u16 = 19868
+    let s2 = http.Server.new("127.0.0.1", port2, fn(req: http.Request) http.Response {
+        let untrusted_opts = web.ClientIpOptions {
+            trust_proxy: true
+            trust_forwarded: true
+            trusted_proxies: .{ "10.0.0.1" }
+        }
+        return http.Response.text(web.client_ip(req, untrusted_opts) + "|" + web.client_proto(req, untrusted_opts))
+    })
+    let run2 = co s2.start(1)
+    wait_for_port(port2)
+    let r_un = http.get("http://127.0.0.1:" + port2 + "/", http.Options {
+        headers: http.Headers {
+            "X-Forwarded-For" => "203.0.113.55"
+            "X-Forwarded-Proto" => "https"
+        }
+    }) !!
+    assert(r_un.body == "127.0.0.1|http")
+
+    s2.shutdown()
+    await run2 !!
     server.shutdown()
     await running !!
 }

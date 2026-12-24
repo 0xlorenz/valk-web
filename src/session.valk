@@ -1,13 +1,18 @@
 use valk.core
+use valk.crypto
+use valk.fs
 use valk.http
+use valk.io
 use valk.json
 use valk.time
 
 value SESSION_FLASH_PREFIX ("__flash:")
 value SESSION_CREATED_AT_KEY ("__created_at")
+value SESSION_LAST_ACTIVE_KEY ("__last_active")
 value SESSION_COOKIE_AAD ("valk-web-session-v1")
 value SESSION_ID_BYTES (32)
 value MEMORY_CLEANUP_INTERVAL (128)
+value FILE_CLEANUP_INTERVAL (128)
 /// Default maximum number of sessions stored in a `MemorySessionStore`.
 + value DEFAULT_MAX_SESSIONS (100000)
 /// Maximum browser cookie size per RFC 6265 (4096 bytes).
@@ -136,6 +141,32 @@ global active_sessions: HashMap[uint, Session] (.new())
         return m.has(key)
     }
 
+    /// Returns all user-defined keys stored in this session (excluding internal metadata and flash keys).
+    + fn keys() Array[String] {
+        let out = Array[String].new()
+        let m = this.data_map ?? return out
+        each m as _, k {
+            if !is_internal_session_key(k) : out.append(k)
+        }
+        return out
+    }
+
+    /// Returns `true` when this session contains no user-defined keys.
+    + fn is_empty() bool {
+        let m = this.data_map ?? return true
+        each m as _, k {
+            if !is_internal_session_key(k) : return false
+        }
+        return true
+    }
+
+    /// Returns the Unix timestamp (seconds) when this session was created, if tracked
+    /// (recorded when `max_lifetime_seconds > 0`).
+    + fn created_at() ?uint {
+        let raw = this.get(SESSION_CREATED_AT_KEY) ?? return null
+        return raw.to_uint() ! null
+    }
+
     /// Removes all keys and flash messages from the session and marks it dirty.
     + fn clear() {
         let m = this.data_map ?? return
@@ -185,6 +216,12 @@ global active_sessions: HashMap[uint, Session] (.new())
         return m.get(SESSION_FLASH_PREFIX + key) ! null
     }
 
+    /// Returns whether a pending flash message exists under `key`.
+    + fn has_flash(key: String) bool {
+        let m = this.data_map ?? return false
+        return m.has(SESSION_FLASH_PREFIX + key)
+    }
+
     /// Reads and immediately removes the flash message stored under `key`.
     ///
     /// Returns `null` when no flash message exists for `key`.
@@ -215,6 +252,10 @@ global active_sessions: HashMap[uint, Session] (.new())
         }
         return result
     }
+}
+
+fn is_internal_session_key(k: String) bool {
+    return k == SESSION_CREATED_AT_KEY || k == SESSION_LAST_ACTIVE_KEY || k.starts_with(SESSION_FLASH_PREFIX)
 }
 
 /// Pluggable backend interface for storing server-side sessions.
@@ -447,6 +488,150 @@ class DecodedCookieSession {
     }
 }
 
+class FileStoreState {
+    ops: uint (0)
+}
+
+/// Thread-safe disk-backed `SessionStore` storing each session as an atomic JSON file.
+///
+/// Session IDs are hashed with SHA-256 hex for filenames to prevent path traversal, files are
+/// written atomically with `0600` permissions, and expired files are removed lazily and during
+/// periodic or explicit `cleanup()` runs.
++ class FileSessionStore $atomic is SessionStore {
+    - dir: String
+    - sync_writes: bool
+    - state: core.Lock[FileStoreState]
+
+    /// Creates a `FileSessionStore` in `directory`, creating the directory if it does not exist.
+    ///
+    /// Set `sync_writes: true` to `fsync` session files on every save (stronger crash durability,
+    /// slower writes; defaults to `false`).
+    + static fn new(directory: String, sync_writes: bool (false)) SELF !io.IoError {
+        if !fs.is_dir(directory) {
+            fs.create_dir_all(directory, 0c700) !>
+        }
+        return SELF {
+            dir: directory
+            sync_writes: sync_writes
+            state: core.Lock[FileStoreState].new(FileStoreState {}) ! panic("Failed to initialize FileSessionStore lock")
+        }
+    }
+
+    fn path_for(id: String) String @threadsafe {
+        let digest: [u8 x 32] = { 0... }
+        crypto.hash_in(id, crypto.HashAlgorithm.sha256, &digest)
+        let hex: [u8 x 64] = { 0... }
+        let digits = "0123456789abcdef"
+        let i: uint = 0
+        while i < 32 {
+            let b = digest[i].to(uint)
+            hex[i * 2] = digits[b >> 4]
+            hex[i * 2 + 1] = digits[b & 0x0F]
+            i++
+        }
+        return fs.add(this.dir, (&hex[0 .. 64]).to_string() + ".json")
+    }
+
+    /// Loads session data for `id` from disk, returning `null` if missing, corrupt, or expired.
+    + fn load(id: String) ?Map[String] @threadsafe {
+        if id.bytes == 0 : return null
+        let path = this.path_for(id)
+        let raw = fs.read(path) ! return null
+        let val = json.decode(raw) ! return null
+        let exp = val.get_int("exp") ! 0
+        if exp < 0 : return null
+        if exp > 0 {
+            let now = clamp_uint_to_int(time.unix_ms() / 1000)
+            if now >= exp {
+                fs.delete_file(path) _
+                return null
+            }
+        }
+        let obj = val.get_object("data") ! return null
+        let out = Map[String].new()
+        each obj as item, k {
+            let sv = item.string_value() ! continue
+            out.set(k, sv)
+        }
+        return out
+    }
+
+    /// Atomically persists `data` under `id` on disk with lifetime `ttl_seconds`.
+    + fn save(id: String, data: Map[String], ttl_seconds: uint) @threadsafe {
+        if id.bytes == 0 : return
+        let root = json.new_object()
+        let now_sec = time.unix_ms() / 1000
+        let exp: int = ttl_seconds > 0 ? clamp_uint_to_int(sat_add_uint(now_sec, ttl_seconds)) : 0
+        root.set("exp", json.new_int(exp))
+        let data_obj = json.new_object()
+        each data as v, k : data_obj.set(k, json.new_string(v))
+        root.set("data", json.from(data_obj))
+        let encoded = json.encode(root)
+        let path = this.path_for(id)
+
+        let run_cleanup = false
+        lock this.state as s {
+            fs.write_atomic(path, encoded, this.sync_writes, 0c600) _
+            s.ops++
+            if s.ops >= FILE_CLEANUP_INTERVAL {
+                s.ops = 0
+                run_cleanup = true
+            }
+        }
+        if run_cleanup : this.cleanup()
+    }
+
+    /// Deletes session file `id` from disk.
+    + fn delete(id: String) @threadsafe {
+        if id.bytes == 0 : return
+        fs.delete_file(this.path_for(id)) _
+    }
+
+    /// Scans the session directory, deleting expired session files and returning how many were removed.
+    + fn cleanup() uint @threadsafe {
+        let now = clamp_uint_to_int(time.unix_ms() / 1000)
+        let removed: uint = 0
+        lock this.state as _ {
+            let iter = fs.read_dir(this.dir) ! return 0
+            defer { iter.close() _ }
+            while true {
+                let name = iter.next() ! break
+                if !isset(name) : break
+                if !name.ends_with(".json") : continue
+                let path = fs.add(this.dir, name)
+                let raw = fs.read(path) ! continue
+                let val = json.decode(raw) ! {
+                    fs.delete_file(path) _
+                    removed++
+                    continue
+                }
+                let exp = val.get_int("exp") ! 0
+                if exp > 0 && now >= exp {
+                    fs.delete_file(path) _
+                    removed++
+                }
+            }
+        }
+        return removed
+    }
+
+    /// Returns the number of currently stored (non-expired) session files on disk.
+    + fn count() uint @threadsafe {
+        this.cleanup()
+        let total: uint = 0
+        lock this.state as _ {
+            let iter = fs.read_dir(this.dir) ! return 0
+            defer { iter.close() _ }
+            while true {
+                let name = iter.next() ! break
+                if !isset(name) : break
+                if name.ends_with(".json") : total++
+            }
+        }
+        return total
+    }
+}
+
 /// Configuration for `session_middleware`.
 + class SessionOptions {
     /// Cookie name used to carry the session ID or encrypted session payload; defaults to `"valk_session"`.
@@ -456,6 +641,9 @@ class DecodedCookieSession {
     /// Optional absolute maximum session lifetime in seconds (enforced even with `rolling: true`);
     /// `0` disables the absolute cap.
     + max_lifetime_seconds: uint (0)
+    /// Optional idle timeout in seconds: expires a session if no request arrives within this many
+    /// seconds since its previous activity; `0` disables explicit idle tracking.
+    + idle_timeout_seconds: uint (0)
     /// Optional HMAC secret to sign server-side session ID cookies (ignored by `CookieSessionStore`).
     + secret: String ("")
     /// Optional previous HMAC secrets accepted when verifying signed session ID cookies during
@@ -486,6 +674,7 @@ class DecodedCookieSession {
     let cookie_name = opts.cookie_name
     let ttl_seconds = opts.ttl_seconds
     let max_lifetime = opts.max_lifetime_seconds
+    let idle_timeout = opts.idle_timeout_seconds
     let signer: ?CookieSigner = opts.secret.bytes > 0 ? (CookieSigner.new(opts.secret, opts.fallback_secrets) ! null) : null
     let save_uninitialized = opts.save_uninitialized
     let rolling = opts.rolling
@@ -504,7 +693,7 @@ class DecodedCookieSession {
 
     return fn(req: http.Request, next: Handler) http.Response {
         let raw_cookie = req.cookie(cookie_name) ! ""
-        let sess = load_session(store, raw_cookie, signer, max_lifetime)
+        let sess = load_session(store, raw_cookie, signer, max_lifetime, idle_timeout)
 
         let rkey = request_key(req)
         let prev_sess = active_sessions.get(rkey) ! null
@@ -516,7 +705,7 @@ class DecodedCookieSession {
 
         let res = next(req)
 
-        let needs_write = sess.destroyed || sess.dirty || sess.needs_rekey || (rolling && !sess.is_new) || (save_uninitialized && sess.is_new)
+        let needs_write = sess.destroyed || sess.dirty || sess.needs_rekey || ((rolling || idle_timeout > 0) && !sess.is_new) || (save_uninitialized && sess.is_new)
         if needs_write {
             let resolved_max_age: ?int = has_c_max_age ? c_max_age_val : (ttl_seconds > 0 ? clamp_uint_to_int(ttl_seconds) : null)
             let resolved_expires: ?time.DateTime = has_c_expires ? (time.DateTime.from_unix_seconds(c_expires_sec) ! null) : null
@@ -530,7 +719,7 @@ class DecodedCookieSession {
                 same_site: c_same_site
                 partitioned: c_partitioned
             }
-            persist_session(store, sess, res, cookie_name, ttl_seconds, max_lifetime, signer, save_uninitialized, rolling, cookie_opts, on_error)
+            persist_session(store, sess, res, cookie_name, ttl_seconds, max_lifetime, idle_timeout, signer, save_uninitialized, rolling, cookie_opts, on_error)
         }
         return res
     }
@@ -544,12 +733,22 @@ fn session_exceeded_max_lifetime(data: Map[String], max_lifetime: uint) bool {
     return now_sec >= sat_add_uint(created, max_lifetime)
 }
 
-fn load_session(store: $S, raw_cookie: String, signer: ?CookieSigner, max_lifetime: uint) Session {
+fn session_exceeded_idle_timeout(data: Map[String], idle_timeout: uint) bool {
+    if idle_timeout == 0 : return false
+    let raw = data.get(SESSION_LAST_ACTIVE_KEY) ! return false
+    let last_active = raw.to_uint() ! return true
+    let now_sec = time.unix_ms() / 1000
+    return now_sec >= sat_add_uint(last_active, idle_timeout)
+}
+
+fn load_session(store: $S, raw_cookie: String, signer: ?CookieSigner, max_lifetime: uint, idle_timeout: uint) Session {
     if raw_cookie.bytes == 0 : return Session.new()
     #if S.$nonnull.$is_type_of(CookieSessionStore)
     let _ = signer
     let decoded = store.decode_cookie(raw_cookie) ?? return Session.new()
-    if session_exceeded_max_lifetime(decoded.data, max_lifetime) : return Session.new()
+    if session_exceeded_max_lifetime(decoded.data, max_lifetime) || session_exceeded_idle_timeout(decoded.data, idle_timeout) {
+        return Session.new()
+    }
     return Session {
         id_value: decoded.id
         data_map: decoded.data
@@ -566,7 +765,7 @@ fn load_session(store: $S, raw_cookie: String, signer: ?CookieSigner, max_lifeti
     }
     if sid.bytes == 0 : return Session.new()
     let loaded = store.load(sid) ?? return Session.new()
-    if session_exceeded_max_lifetime(loaded, max_lifetime) {
+    if session_exceeded_max_lifetime(loaded, max_lifetime) || session_exceeded_idle_timeout(loaded, idle_timeout) {
         store.delete(sid)
         return Session.new()
     }
@@ -590,6 +789,7 @@ fn persist_session(
     cookie_name: String,
     ttl_seconds: uint,
     max_lifetime: uint,
+    idle_timeout: uint,
     signer: ?CookieSigner,
     save_uninitialized: bool,
     rolling: bool,
@@ -606,11 +806,16 @@ fn persist_session(
         return
     }
 
-    let should_save = sess.dirty || sess.needs_rekey || (rolling && !sess.is_new) || (save_uninitialized && sess.is_new)
+    let touch_idle = idle_timeout > 0 && !sess.is_new
+    let should_save = sess.dirty || sess.needs_rekey || touch_idle || (rolling && !sess.is_new) || (save_uninitialized && sess.is_new)
     if !should_save : return
 
+    let now_sec = time.unix_ms() / 1000
     if max_lifetime > 0 && !sess.has(SESSION_CREATED_AT_KEY) {
-        sess.data.set(SESSION_CREATED_AT_KEY, "" + (time.unix_ms() / 1000))
+        sess.data.set(SESSION_CREATED_AT_KEY, "" + now_sec)
+    }
+    if idle_timeout > 0 {
+        sess.data.set(SESSION_LAST_ACTIVE_KEY, "" + now_sec)
     }
 
     let sid = sess.id
@@ -633,7 +838,7 @@ fn persist_session(
     }
     let old = sess.old_id
     if isset(old) : store.delete(old)
-    if sess.dirty || rolling || save_uninitialized {
+    if sess.dirty || rolling || save_uninitialized || touch_idle {
         store.save(sid, sess.data, ttl_seconds)
     }
     if need_cookie {

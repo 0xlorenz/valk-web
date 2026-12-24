@@ -1,0 +1,111 @@
+use web
+use valk.http
+
+test "Negotiate: media types, quality values, specificity, and exclusions" {
+    let offered: Array[String] = .{ "application/json", "text/html", "text/plain" }
+
+    assert((web.negotiate_media_type("", offered) ?? "") == "application/json")
+    assert((web.negotiate_media_type("*/*", offered) ?? "") == "application/json")
+    assert((web.negotiate_media_type("text/html, application/json;q=0.9", offered) ?? "") == "text/html")
+    assert((web.negotiate_media_type("text/html;q=0.5, application/json;q=0.8", offered) ?? "") == "application/json")
+    // Specificity: exact match beats wildcard at same q
+    assert((web.negotiate_media_type("*/*, text/plain", offered) ?? "") == "text/plain")
+    assert((web.negotiate_media_type("text/*, text/plain", offered) ?? "") == "text/plain")
+    // Explicit q=0 exclusion overrides wildcard
+    assert((web.negotiate_media_type("application/json;q=0, */*;q=0.8", offered) ?? "") == "text/html")
+    assert(!isset(web.negotiate_media_type("image/png, image/webp", offered)))
+    assert(!isset(web.negotiate_media_type("*/*;q=0", offered)))
+    assert(!isset(web.negotiate_media_type("text/html", .{})))
+    // Case-insensitive matching
+    assert((web.negotiate_media_type("TEXT/HTML", offered) ?? "") == "text/html")
+}
+
+test "Negotiate: languages with BCP 47 prefix matching and exclusions" {
+    let offered: Array[String] = .{ "en-US", "fr-FR", "de" }
+
+    assert((web.negotiate_language("", offered) ?? "") == "en-US")
+    assert((web.negotiate_language("fr-FR, en;q=0.8", offered) ?? "") == "fr-FR")
+    // Prefix: client "en" matches "en-US", client "de-AT" matches "de"
+    assert((web.negotiate_language("en", offered) ?? "") == "en-US")
+    assert((web.negotiate_language("de-AT, fr;q=0.5", offered) ?? "") == "de")
+    // Exact match beats prefix match at same q
+    assert((web.negotiate_language("en, fr-FR", offered) ?? "") == "fr-FR")
+    // Exclusion q=0
+    assert((web.negotiate_language("en-US;q=0, *;q=0.5", offered) ?? "") == "fr-FR")
+    assert(!isset(web.negotiate_language("ja-JP", offered)))
+}
+
+test "Negotiate: content encodings and implicit identity" {
+    let offered: Array[String] = .{ "zstd", "gzip", "deflate", "identity" }
+
+    assert((web.negotiate_encoding("", offered) ?? "") == "identity")
+    assert(!isset(web.negotiate_encoding("", .{ "zstd", "gzip" })))
+    assert((web.negotiate_encoding("gzip, deflate, zstd", offered) ?? "") == "zstd")
+    assert((web.negotiate_encoding("gzip;q=1.0, zstd;q=0.5", offered) ?? "") == "gzip")
+    assert((web.negotiate_encoding("zstd;q=0, gzip;q=0, *;q=0.5", offered) ?? "") == "deflate")
+    assert((web.negotiate_encoding("br", offered) ?? "") == "identity")
+    assert(!isset(web.negotiate_encoding("br, identity;q=0", offered)))
+    assert(!isset(web.negotiate_encoding("*;q=0", offered)))
+}
+
+test "Negotiate HTTP: accepts, accepts_language, accepts_encoding and RequestView variants" {
+    let port: u16 = 19850
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let mt = web.accepts(req, .{ "application/json", "text/html" }) ?? "none"
+        let lang = web.accepts_language(req, .{ "en-US", "nl-NL" }) ?? "none"
+        let enc = web.accepts_encoding(req, .{ "zstd", "gzip" }) ?? "none"
+        return http.Response.text(mt + "|" + lang + "|" + enc)
+    })
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let client = http.Client.new()
+    let base = "http://127.0.0.1:" + port
+
+    let r1 = client.get(base + "/", http.Options {
+        headers: http.Headers {
+            "Accept" => "text/html;q=0.9, application/json;q=0.5"
+            "Accept-Language" => "nl, en;q=0.7"
+            "Accept-Encoding" => "gzip, zstd;q=0.8"
+        }
+    }) !!
+    assert(r1.body == "text/html|nl-NL|gzip")
+
+    let r2 = client.get(base + "/", http.Options {
+        headers: http.Headers {
+            "Accept" => "image/png"
+            "Accept-Language" => "ja"
+            "Accept-Encoding" => "br"
+        }
+    }) !!
+    assert(r2.body == "none|none|none")
+
+    client.close()
+    server.shutdown()
+    await running !!
+
+    // DirectHandler RequestView variants
+    let port2: u16 = 19851
+    let dserver = http.Server.new("127.0.0.1", port2, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        let mt = web.accepts_view(req, .{ "application/json", "text/plain" }) ?? "none"
+        let lang = web.accepts_language_view(req, .{ "en", "de" }) ?? "none"
+        let enc = web.accepts_encoding_view(req, .{ "zstd", "gzip" }) ?? "none"
+        res.send(mt + "|" + lang + "|" + enc)
+    })
+    let running2 = co dserver.start(1)
+    wait_for_port(port2)
+
+    let c2 = http.Client.new()
+    let r3 = c2.get("http://127.0.0.1:" + port2 + "/", http.Options {
+        headers: http.Headers {
+            "Accept" => "text/plain"
+            "Accept-Language" => "de-DE"
+            "Accept-Encoding" => "zstd, gzip"
+        }
+    }) !!
+    assert(r3.body == "text/plain|de|zstd")
+
+    c2.close()
+    dserver.shutdown()
+    await running2 !!
+}

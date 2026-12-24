@@ -8,7 +8,7 @@ fn main() {
     let store = web.MemorySessionStore.new()
 
     let handler: web.Handler = fn(req: http.Request) http.Response {
-        let sess = web.session(req) ?! return http.Response.empty(500)
+        let sess = web.session(req) ?? return http.Response.empty(500)
 
         if req.method == "GET" && req.path == "/" {
             let user = sess.get("user") ?? "guest"
@@ -18,7 +18,8 @@ fn main() {
         }
 
         if req.method == "POST" && req.path == "/login" {
-            let name = req.form().get("name") !? "alice"
+            let form = req.form() ! Map[String].new()
+            let name = form.get("name") ! "alice"
             sess.regenerate_id()
             sess.set("user", name)
             sess.flash("notice", "Signed in as " + name)
@@ -66,8 +67,8 @@ fn main() {
         headers: http.Headers { "Origin" => "https://app.example.com" }
     }) !!
     println("GET / -> " + home.status + " | " + home.body)
-    println("X-Frame-Options: " + (home.headers.get("x-frame-options") !? ""))
-    println("Access-Control-Allow-Origin: " + (home.headers.get("access-control-allow-origin") !? ""))
+    println("X-Frame-Options: " + (home.headers.get("x-frame-options") ! ""))
+    println("Access-Control-Allow-Origin: " + (home.headers.get("access-control-allow-origin") ! ""))
 
     // Extract CSRF token from hidden input
     let marker = "value=\""

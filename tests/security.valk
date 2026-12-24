@@ -287,3 +287,61 @@ test "SecurityHeaders HTTP: CORP, COEP, CSP-Report-Only + html_escape and is_saf
     assert(!web.is_safe_redirect("/\t/evil.com"))
     assert(!web.is_safe_redirect(" /leading-space"))
 }
+
+test "Security: CspBuilder fluent API, strict preset, injection sanitization, and csp_nonce_middleware" {
+    let strict = web.CspBuilder.strict().upgrade_insecure_requests().build()
+    assert(strict.contains("default-src 'none'"))
+    assert(strict.contains("script-src 'self'"))
+    assert(strict.contains("frame-ancestors 'none'"))
+    assert(strict.contains("object-src 'none'"))
+    assert(strict.ends_with("upgrade-insecure-requests"))
+
+    // Directive replacement & header-injection sanitization
+    let nonce = web.csp_nonce_token()
+    assert(nonce.bytes >= 20)
+    let csp_b = web.CspBuilder.new()
+        .default_src(.{ "'self'" })
+        .script_src(.{ "'self'", web.csp_nonce_source(nonce), "https://cdn.example.com;evil\r\nX-Injected:1" })
+        .script_src(.{ "'self'", web.csp_nonce_source(nonce) }) // replaces previous script-src
+        .report_uri("/csp-report")
+    let out = ByteBuffer.new(128)
+    let n = csp_b.build_into(out) !!
+    let built = out.into_string()
+    assert(n == built.bytes)
+    assert(built == "default-src 'self'; script-src 'self' 'nonce-" + nonce + "'; report-uri /csp-report")
+
+    // Sanitization removes CR/LF/semicolon/comma
+    let dirty = web.CspBuilder.new().img_src(.{ "'self'", "https://a.test;\r\nbad" }).build()
+    assert(!dirty.contains("\r") && !dirty.contains("\n") && !dirty.contains(";bad"))
+
+    // Per-request csp_nonce_middleware over HTTP
+    let port: u16 = 19859
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let n_val = web.csp_nonce(req) ?? ""
+        if req.path == "/override" {
+            let r = http.Response.text(n_val)
+            r.set_header("Content-Security-Policy", "default-src 'none'")
+            return r
+        }
+        return http.Response.text(n_val)
+    })
+    server.add_middleware(web.csp_nonce_middleware(web.CspNonceOptions {
+        policy_template: "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'nonce-{nonce}'"
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    let r1 = http.get(base + "/") !!
+    let r2 = http.get(base + "/") !!
+    assert(r1.body.bytes >= 20 && r2.body.bytes >= 20 && r1.body != r2.body)
+    let expected_csp1 = "default-src 'self'; script-src 'self' 'nonce-" + r1.body + "'; style-src 'nonce-" + r1.body + "'"
+    assert((r1.headers.get("content-security-policy") ! "") == expected_csp1)
+
+    // Handler override is preserved
+    let r_ov = http.get(base + "/override") !!
+    assert((r_ov.headers.get("content-security-policy") ! "") == "default-src 'none'")
+
+    server.shutdown()
+    await running !!
+}

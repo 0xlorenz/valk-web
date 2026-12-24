@@ -79,6 +79,79 @@ use valk.io
     return current
 }
 
+/// Wraps `middleware` so it only runs when `predicate(req)` returns `true`.
++ fn middleware_if(predicate: atomic fn(http.Request)(bool), middleware: Middleware) Middleware {
+    return fn(req: http.Request, next: Handler) http.Response {
+        if predicate(req) : return middleware(req, next)
+        return next(req)
+    }
+}
+
+/// Wraps `middleware` so it only runs for requests whose path matches `route_prefix`
+/// on a path-segment boundary (e.g. `"/api"` matches `"/api"` and `"/api/users"`, not `"/apiv2"`).
++ fn middleware_for_prefix(route_prefix: String, middleware: Middleware) Middleware {
+    return fn(req: http.Request, next: Handler) http.Response {
+        if path_matches_prefix(req.path, route_prefix) : return middleware(req, next)
+        return next(req)
+    }
+}
+
+/// Fluent builder for composing an ordered stack of `Middleware` around a `Handler`.
+///
+/// Middlewares run in the order they are added (first added runs outermost).
++ class Pipeline {
+    - middlewares: Array[Middleware] (.{})
+
+    /// Creates an empty middleware pipeline.
+    + static fn new() SELF {
+        return SELF {}
+    }
+
+    /// Appends `middleware` to the pipeline and returns `this` for chaining.
+    + fn add(middleware: Middleware) SELF {
+        this.middlewares.append(middleware)
+        return this
+    }
+
+    /// Appends `middleware` guarded by `predicate` and returns `this` for chaining.
+    + fn add_if(predicate: atomic fn(http.Request)(bool), middleware: Middleware) SELF {
+        this.middlewares.append(middleware_if(predicate, middleware))
+        return this
+    }
+
+    /// Appends `middleware` scoped to `route_prefix` and returns `this` for chaining.
+    + fn add_prefix(route_prefix: String, middleware: Middleware) SELF {
+        this.middlewares.append(middleware_for_prefix(route_prefix, middleware))
+        return this
+    }
+
+    /// Wraps `handler` with all middlewares in this pipeline, returning the composed `Handler`.
+    + fn build(handler: Handler) Handler {
+        return chain(handler, this.middlewares)
+    }
+}
+
+/// Fluent builder for composing an ordered stack of `DirectMiddleware` around an `http.DirectHandler`.
++ class DirectPipeline {
+    - middlewares: Array[DirectMiddleware] (.{})
+
+    /// Creates an empty direct-handler middleware pipeline.
+    + static fn new() SELF {
+        return SELF {}
+    }
+
+    /// Appends `middleware` to the pipeline and returns `this` for chaining.
+    + fn add(middleware: DirectMiddleware) SELF {
+        this.middlewares.append(middleware)
+        return this
+    }
+
+    /// Wraps `handler` with all middlewares in this pipeline, returning the composed `DirectHandler`.
+    + fn build(handler: http.DirectHandler) http.DirectHandler {
+        return chain_direct(handler, this.middlewares)
+    }
+}
+
 /// Escapes HTML special characters (`&`, `"`, `'`, `<`, `>`) for safe embedding in HTML text
 /// and quoted attribute values.
 + fn html_escape(text: local &[u8]) String {
@@ -126,30 +199,97 @@ use valk.io
     /// `"CF-Connecting-IP"` or `"X-Real-IP"`). Checked before `X-Forwarded-For` when set
     /// and `trust_proxy` is true.
     + client_ip_header: String ("")
+    /// When true (with `trust_proxy: true`), parses RFC 7239 `Forwarded` headers (`for=`,
+    /// `proto=`, `host=`) before falling back to `X-Forwarded-*`.
+    + trust_forwarded: bool (false)
+    /// Optional allowlist of trusted proxy peer IP addresses. When non-empty, proxy headers
+    /// are only trusted if `req.peer_address.ip()` matches an entry in this list.
+    + trusted_proxies: Array[String] (.{})
 }
 
 /// Extracts the client IP address from `req` using `options` (defaults to `req.peer_address.ip()`).
 ///
-/// When `trust_proxy` is true, checks `client_ip_header` first (if configured), then selects
-/// the `trusted_hops`-th address from the right across all `X-Forwarded-For` headers, falling
-/// back to `req.peer_address.ip()`.
+/// When `trust_proxy` is true (and `peer_address` matches `trusted_proxies` if configured),
+/// checks `client_ip_header` first, then RFC 7239 `Forwarded` (when `trust_forwarded` is true),
+/// then selects the `trusted_hops`-th address from the right across `X-Forwarded-For` headers,
+/// falling back to `req.peer_address.ip()`.
 + fn client_ip(req: http.Request, options: ?ClientIpOptions (null)) String {
     if !isset(options) || !options.trust_proxy : return req.peer_address.ip()
-    return extract_client_ip_req(req, options.trusted_hops, options.client_ip_header)
+    let peer = req.peer_address.ip()
+    if !is_trusted_proxy_peer_arr(peer, options.trusted_proxies) : return peer
+    return extract_client_ip_req(req, options.trusted_hops, options.client_ip_header, options.trust_forwarded)
 }
 
 /// Extracts the client IP address from a zero-copy `http.RequestView` using `options`.
 + fn client_ip_view(req: &http.RequestView, options: ?ClientIpOptions (null)) String {
     if !isset(options) || !options.trust_proxy : return req.peer_address.ip()
-    return extract_client_ip_req_view(req, options.trusted_hops, options.client_ip_header)
+    let peer = req.peer_address.ip()
+    if !is_trusted_proxy_peer_arr(peer, options.trusted_proxies) : return peer
+    return extract_client_ip_req_view(req, options.trusted_hops, options.client_ip_header, options.trust_forwarded)
 }
 
-fn extract_client_ip_req(req: http.Request, trusted_hops: uint, client_ip_header: String) String {
+/// Extracts the client scheme (`"https"` or `"http"`) for `req` using `options`.
+///
+/// When `trust_proxy` is true (and the peer is trusted), inspects RFC 7239 `Forwarded`
+/// (`proto=`) when `trust_forwarded` is true and then `X-Forwarded-Proto`; defaults to `"http"`.
++ fn client_proto(req: http.Request, options: ?ClientIpOptions (null)) String {
+    if !isset(options) || !options.trust_proxy : return "http"
+    if !is_trusted_proxy_peer_arr(req.peer_address.ip(), options.trusted_proxies) : return "http"
+    return extract_client_proto_req(req, options.trusted_hops, options.trust_forwarded)
+}
+
+/// Extracts the client scheme (`"https"` or `"http"`) from a zero-copy `http.RequestView`.
++ fn client_proto_view(req: &http.RequestView, options: ?ClientIpOptions (null)) String {
+    if !isset(options) || !options.trust_proxy : return "http"
+    if !is_trusted_proxy_peer_arr(req.peer_address.ip(), options.trusted_proxies) : return "http"
+    return extract_client_proto_req_view(req, options.trusted_hops, options.trust_forwarded)
+}
+
+/// Extracts the effective client `Host` for `req` using `options`.
+///
+/// When `trust_proxy` is true (and the peer is trusted), inspects RFC 7239 `Forwarded`
+/// (`host=`) when `trust_forwarded` is true and then `X-Forwarded-Host`, falling back to `Host`.
++ fn client_host(req: http.Request, options: ?ClientIpOptions (null)) String {
+    if isset(options) && options.trust_proxy && is_trusted_proxy_peer_arr(req.peer_address.ip(), options.trusted_proxies) {
+        let h = extract_forwarded_host_req(req, options.trusted_hops, options.trust_forwarded)
+        if h.bytes > 0 : return h
+    }
+    return trim_ascii_ws(req.header("host") ! "").to_string()
+}
+
+/// Extracts the effective client `Host` from a zero-copy `http.RequestView`.
++ fn client_host_view(req: &http.RequestView, options: ?ClientIpOptions (null)) String {
+    if isset(options) && options.trust_proxy && is_trusted_proxy_peer_arr(req.peer_address.ip(), options.trusted_proxies) {
+        let h = extract_forwarded_host_req_view(req, options.trusted_hops, options.trust_forwarded)
+        if h.bytes > 0 : return h
+    }
+    return trim_ascii_ws(req.header_view("host") ! "").to_string()
+}
+
+fn is_trusted_proxy_peer_arr(peer: local &[u8], trusted: Array[String]) bool {
+    if trusted.length == 0 : return true
+    each trusted as ip {
+        if ip.bytes == peer.length && peer.equals(ip) : return true
+    }
+    return false
+}
+
+fn is_trusted_proxy_peer_joined(peer: local &[u8], trusted_joined: local &[u8]) bool {
+    if trusted_joined.length == 0 : return true
+    return joined_contains_exact(trusted_joined, peer)
+}
+
+fn extract_client_ip_req(req: http.Request, trusted_hops: uint, client_ip_header: String, trust_forwarded: bool (false)) String {
     if client_ip_header.bytes > 0 {
         let hv = req.header(client_ip_header) ! ""
         let trimmed = trim_ascii_ws(hv)
         if trimmed.length > 0 : return trimmed.to_string()
     }
+    if trust_forwarded && trusted_hops > 0 {
+        let entries = parse_forwarded_headers(req.headers().get_all("forwarded"))
+        let f_ip = extract_forwarded_for_from_right(entries, trusted_hops)
+        if f_ip.bytes > 0 : return f_ip
+    }
     if trusted_hops > 0 {
         let all_xff = req.headers().get_all("x-forwarded-for")
         if all_xff.length == 1 {
@@ -164,11 +304,16 @@ fn extract_client_ip_req(req: http.Request, trusted_hops: uint, client_ip_header
     return req.peer_address.ip()
 }
 
-fn extract_client_ip_req_view(req: &http.RequestView, trusted_hops: uint, client_ip_header: String) String {
+fn extract_client_ip_req_view(req: &http.RequestView, trusted_hops: uint, client_ip_header: String, trust_forwarded: bool (false)) String {
     if client_ip_header.bytes > 0 {
         let hv = req.header_view(client_ip_header) ! ""
         let trimmed = trim_ascii_ws(hv)
         if trimmed.length > 0 : return trimmed.to_string()
+    }
+    if trust_forwarded && trusted_hops > 0 {
+        let entries = parse_forwarded_headers(req.headers().get_all("forwarded"))
+        let f_ip = extract_forwarded_for_from_right(entries, trusted_hops)
+        if f_ip.bytes > 0 : return f_ip
     }
     if trusted_hops > 0 {
         let all_xff = req.headers().get_all("x-forwarded-for")
@@ -182,6 +327,220 @@ fn extract_client_ip_req_view(req: &http.RequestView, trusted_hops: uint, client
         }
     }
     return req.peer_address.ip()
+}
+
+fn extract_client_proto_req(req: http.Request, trusted_hops: uint, trust_forwarded: bool) String {
+    if trust_forwarded && trusted_hops > 0 {
+        let proto = extract_forwarded_proto_from_right(parse_forwarded_headers(req.headers().get_all("forwarded")), trusted_hops)
+        if proto.bytes > 0 : return proto
+    }
+    let xfp = req.header("x-forwarded-proto") ! ""
+    let hops = trusted_hops > 0 ? trusted_hops : 1
+    let found = extract_xff_from_right(xfp, hops)
+    if found.equals_ignore_ascii_case("https") : return "https"
+    if found.equals_ignore_ascii_case("http") : return "http"
+    return "http"
+}
+
+fn extract_client_proto_req_view(req: &http.RequestView, trusted_hops: uint, trust_forwarded: bool) String {
+    if trust_forwarded && trusted_hops > 0 {
+        let proto = extract_forwarded_proto_from_right(parse_forwarded_headers(req.headers().get_all("forwarded")), trusted_hops)
+        if proto.bytes > 0 : return proto
+    }
+    let xfp = req.header_view("x-forwarded-proto") ! ""
+    let hops = trusted_hops > 0 ? trusted_hops : 1
+    let found = extract_xff_from_right(xfp, hops)
+    if found.equals_ignore_ascii_case("https") : return "https"
+    if found.equals_ignore_ascii_case("http") : return "http"
+    return "http"
+}
+
+fn extract_forwarded_host_req(req: http.Request, trusted_hops: uint, trust_forwarded: bool) String {
+    if trust_forwarded && trusted_hops > 0 {
+        let host = extract_forwarded_host_from_right(parse_forwarded_headers(req.headers().get_all("forwarded")), trusted_hops)
+        if host.bytes > 0 : return host
+    }
+    let xfh = req.header("x-forwarded-host") ! ""
+    let hops = trusted_hops > 0 ? trusted_hops : 1
+    let found = extract_xff_from_right(xfh, hops)
+    return found.length > 0 ? found.to_string() : ""
+}
+
+fn extract_forwarded_host_req_view(req: &http.RequestView, trusted_hops: uint, trust_forwarded: bool) String {
+    if trust_forwarded && trusted_hops > 0 {
+        let host = extract_forwarded_host_from_right(parse_forwarded_headers(req.headers().get_all("forwarded")), trusted_hops)
+        if host.bytes > 0 : return host
+    }
+    let xfh = req.header_view("x-forwarded-host") ! ""
+    let hops = trusted_hops > 0 ? trusted_hops : 1
+    let found = extract_xff_from_right(xfh, hops)
+    return found.length > 0 ? found.to_string() : ""
+}
+
+struct ForwardedHop {
+    for_node: ?String (null)
+    host: ?String (null)
+    proto: ?String (null)
+}
+
+fn parse_forwarded_headers(headers: Array[String]) Array[ForwardedHop] {
+    let out = Array[ForwardedHop].new(2)
+    each headers as val {
+        if val.bytes > 0 : parse_forwarded_str_into(val, out)
+    }
+    return out
+}
+
+fn parse_forwarded_str_into(value: local &[u8], out: Array[ForwardedHop]) {
+    let len = value.length
+    let pos: uint = 0
+    while pos < len {
+        while pos < len && (value[pos] == ' ' || value[pos] == '\t' || value[pos] == ',') : pos++
+        if pos >= len : break
+
+        let hop = ForwardedHop {}
+        let has_any = false
+        while pos < len {
+            while pos < len && (value[pos] == ' ' || value[pos] == '\t' || value[pos] == ';') : pos++
+            if pos >= len : break
+            if value[pos] == ',' {
+                pos++
+                break
+            }
+
+            let name_start = pos
+            while pos < len && value[pos] != '=' && value[pos] != ';' && value[pos] != ',' : pos++
+            let name_end = pos
+            while name_end > name_start && (value[name_end - 1] == ' ' || value[name_end - 1] == '\t') : name_end--
+            if pos >= len || value[pos] != '=' : continue
+            pos++
+            while pos < len && (value[pos] == ' ' || value[pos] == '\t') : pos++
+
+            let val_str = ""
+            let valid_val = false
+            if pos < len && value[pos] == '"' {
+                pos++
+                let buf = ByteBuffer.new(32)
+                while pos < len {
+                    let b = value[pos++]
+                    if b == '"' {
+                        valid_val = true
+                        break
+                    }
+                    if b == '\\' && pos < len : buf.write_byte(value[pos++])
+                    else : buf.write_byte(b)
+                }
+                if valid_val : val_str = buf.into_string()
+                while pos < len && (value[pos] == ' ' || value[pos] == '\t') : pos++
+            } else {
+                let val_start = pos
+                while pos < len && value[pos] != ';' && value[pos] != ',' : pos++
+                let val_end = pos
+                while val_end > val_start && (value[val_end - 1] == ' ' || value[val_end - 1] == '\t') : val_end--
+                if val_end > val_start {
+                    val_str = value.view(val_start, val_end - val_start).to_string()
+                    valid_val = true
+                }
+            }
+
+            if valid_val && name_end > name_start {
+                let pname = value.view(name_start, name_end - name_start)
+                if pname.equals_ignore_ascii_case("for") {
+                    hop.for_node = val_str
+                    has_any = true
+                } else if pname.equals_ignore_ascii_case("host") {
+                    hop.host = val_str
+                    has_any = true
+                } else if pname.equals_ignore_ascii_case("proto") {
+                    hop.proto = val_str
+                    has_any = true
+                }
+            }
+
+            if pos < len && value[pos] == ',' {
+                pos++
+                break
+            }
+        }
+        if has_any : out.append(hop)
+    }
+}
+
+fn clean_forwarded_node(node: local &[u8]) local &[u8] {
+    let s = trim_ascii_ws(node)
+    if s.length == 0 : return ""
+    if s.equals_ignore_ascii_case("unknown") || s[0] == '_' : return ""
+    // IPv6 literal with optional port: [2001:db8::1] or [2001:db8::1]:4711
+    if s[0] == '[' {
+        let close = s.index_of_byte(']') ! return ""
+        return s.view(1, close - 1)
+    }
+    // IPv4 with optional :port (only strip when there is a single ':')
+    let colon = s.index_of_byte(':') ! return s
+    let second = s.index_of_byte(':', colon + 1) ! s.length
+    if second < s.length : return s
+    return s.view(0, colon)
+}
+
+fn extract_forwarded_for_from_right(entries: Array[ForwardedHop], hops: uint) String {
+    if hops == 0 || entries.length == 0 : return ""
+    let seen: uint = 0
+    let last_valid = ""
+    let idx = entries.length
+    while idx > 0 {
+        idx--
+        let e = entries.get(idx) ! continue
+        let raw = e.for_node ?? continue
+        let clean = clean_forwarded_node(raw)
+        if clean.length > 0 {
+            last_valid = clean.to_string()
+            seen++
+            if seen == hops : return last_valid
+        }
+    }
+    return last_valid
+}
+
+fn extract_forwarded_proto_from_right(entries: Array[ForwardedHop], hops: uint) String {
+    if hops == 0 || entries.length == 0 : return ""
+    let seen: uint = 0
+    let last_valid = ""
+    let idx = entries.length
+    while idx > 0 {
+        idx--
+        let e = entries.get(idx) ! continue
+        let raw = e.proto ?? continue
+        let trimmed = trim_ascii_ws(raw)
+        if trimmed.equals_ignore_ascii_case("https") {
+            last_valid = "https"
+            seen++
+            if seen == hops : return last_valid
+        } else if trimmed.equals_ignore_ascii_case("http") {
+            last_valid = "http"
+            seen++
+            if seen == hops : return last_valid
+        }
+    }
+    return last_valid
+}
+
+fn extract_forwarded_host_from_right(entries: Array[ForwardedHop], hops: uint) String {
+    if hops == 0 || entries.length == 0 : return ""
+    let seen: uint = 0
+    let last_valid = ""
+    let idx = entries.length
+    while idx > 0 {
+        idx--
+        let e = entries.get(idx) ! continue
+        let raw = e.host ?? continue
+        let trimmed = trim_ascii_ws(raw)
+        if trimmed.length > 0 {
+            last_valid = trimmed.to_string()
+            seen++
+            if seen == hops : return last_valid
+        }
+    }
+    return last_valid
 }
 
 // Picks the `hops`-th non-empty comma-separated token from the right of `xff` (1-indexed).
@@ -458,17 +817,19 @@ fn joined_contains_ignore_case(joined: local &[u8], needle: local &[u8]) bool {
     return false
 }
 
+fn path_matches_prefix(path: local &[u8], prefix: local &[u8]) bool {
+    if prefix.length == 0 || path.length < prefix.length : return false
+    if !path.starts_with(prefix) : return false
+    return path.length == prefix.length || prefix[prefix.length - 1] == '/' || path[prefix.length] == '/'
+}
+
 fn joined_has_prefix_match(joined: local &[u8], path: local &[u8]) bool {
     if joined.length == 0 || path.length == 0 : return false
     let pos: uint = 0
     while pos < joined.length {
         let end = joined.index_of_byte('\n', pos) ! joined.length
         let pfx = joined.view(pos, end - pos)
-        if pfx.length > 0 && path.length >= pfx.length && path.starts_with(pfx) {
-            if path.length == pfx.length || pfx[pfx.length - 1] == '/' || path[pfx.length] == '/' {
-                return true
-            }
-        }
+        if path_matches_prefix(path, pfx) : return true
         pos = end + 1
     }
     return false

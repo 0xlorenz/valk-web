@@ -388,3 +388,82 @@ test "RateLimit HTTP: custom pluggable RateLimitStore implementation" {
     server.shutdown()
     await running !!
 }
+
+test "RateLimiter: token_bucket burst, smooth refill, peek, cleanup, and LRU eviction" {
+    // Refill 10 tokens per 200ms (1 token per 20ms), burst cap 3
+    let limiter = web.RateLimiter.new(10, 200, 100, web.RateLimitStrategy.token_bucket, 3)
+
+    let p0 = limiter.peek("k1")
+    assert(p0.allowed && p0.limit == 3 && p0.remaining == 3)
+
+    let r1 = limiter.check("k1")
+    assert(r1.allowed && r1.limit == 3 && r1.remaining == 2)
+    let r2 = limiter.check_n("k1", 2)
+    assert(r2.allowed && r2.remaining == 0)
+    // Bucket empty -> blocked
+    let r3 = limiter.check("k1")
+    assert(!r3.allowed && r3.retry_after_seconds >= 1)
+
+    // Wait 55ms (~2.7 tokens refilled) -> tokens available
+    time.sleep_ms(55)
+    let r4 = limiter.check("k1")
+    assert(r4.allowed)
+
+    // Wait long enough to fully refill -> cleanup removes full idle bucket
+    time.sleep_ms(120)
+    assert(limiter.cleanup() >= 1)
+    assert(limiter.count() == 0)
+
+    // Bounded capacity with LRU eviction on token_bucket
+    let bounded = web.RateLimiter.new(5, 60000, 2, web.RateLimitStrategy.token_bucket, 5)
+    assert(bounded.check("a").allowed)
+    assert(bounded.check("b").allowed)
+    // Touch "a" so "b" is LRU
+    assert(bounded.check("a").allowed)
+    assert(bounded.check("c").allowed)
+    assert(bounded.count() == 2)
+    // "a" retained (3 left), "b" evicted (fresh 5 left on peek)
+    assert(bounded.peek("a").remaining == 3)
+    assert(bounded.peek("b").remaining == 5)
+}
+
+test "RateLimit HTTP: IETF RateLimit-* standard headers and per-route / header key helpers" {
+    let port: u16 = 19858
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        return http.Response.text("ok:" + req.path)
+    })
+    server.add_middleware(web.rate_limit_middleware(web.RateLimitOptions {
+        max_requests: 2
+        window_seconds: 60
+        strategy: web.RateLimitStrategy.token_bucket
+        burst: 2
+        standard_headers: true
+        legacy_headers: false
+        key_fn: web.rate_limit_key_ip_and_path()
+    }))
+    let running = co server.start(1)
+    wait_for_port(port)
+
+    let base = "http://127.0.0.1:" + port
+    // Route /a gets its own bucket of 2
+    let a1 = http.get(base + "/a") !!
+    assert(a1.status == 200)
+    assert((a1.headers.get("ratelimit-limit") ! "") == "2")
+    assert((a1.headers.get("ratelimit-remaining") ! "") == "1")
+    assert(a1.headers.has("ratelimit-reset"))
+    assert(!a1.headers.has("x-ratelimit-limit"))
+
+    assert((http.get(base + "/a") !!).status == 200)
+    let a3 = http.get(base + "/a") !!
+    assert(a3.status == 429)
+    assert((a3.headers.get("ratelimit-remaining") ! "") == "0")
+    assert(a3.headers.has("retry-after"))
+
+    // Route /b has an independent quota
+    let b1 = http.get(base + "/b") !!
+    assert(b1.status == 200)
+    assert((b1.headers.get("ratelimit-remaining") ! "") == "1")
+
+    server.shutdown()
+    await running !!
+}

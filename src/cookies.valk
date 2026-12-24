@@ -162,6 +162,64 @@ value COOKIE_SEAL_OVERHEAD (28)
             partitioned: this.partitioned
         }
     }
+
+    /// Preset for secure browser-session cookies (`http_only: true`, `secure: true`, `same_site: "Lax"`).
+    + static fn session() SELF {
+        return SELF {}
+    }
+
+    /// Preset for local plain-HTTP development (`secure: false`).
+    + static fn insecure_dev() SELF {
+        return SELF { secure: false }
+    }
+
+    /// Sets `path` and returns `this` for fluent chaining.
+    + fn with_path(path: String) SELF {
+        this.path = path
+        return this
+    }
+
+    /// Sets `domain` and returns `this` for fluent chaining.
+    + fn with_domain(domain: ?String) SELF {
+        this.domain = domain
+        return this
+    }
+
+    /// Sets `max_age` (in seconds) and returns `this` for fluent chaining.
+    + fn with_max_age(seconds: ?int) SELF {
+        this.max_age = seconds
+        return this
+    }
+
+    /// Sets `expires` and returns `this` for fluent chaining.
+    + fn with_expires(expires: ?time.DateTime) SELF {
+        this.expires = expires
+        return this
+    }
+
+    /// Sets `http_only` and returns `this` for fluent chaining.
+    + fn with_http_only(http_only: bool) SELF {
+        this.http_only = http_only
+        return this
+    }
+
+    /// Sets `secure` and returns `this` for fluent chaining.
+    + fn with_secure(secure: bool) SELF {
+        this.secure = secure
+        return this
+    }
+
+    /// Sets `same_site` (`"Lax"`, `"Strict"`, or `"None"`) and returns `this` for fluent chaining.
+    + fn with_same_site(same_site: String) SELF {
+        this.same_site = same_site
+        return this
+    }
+
+    /// Sets `partitioned` (CHIPS) and returns `this` for fluent chaining.
+    + fn with_partitioned(partitioned: bool) SELF {
+        this.partitioned = partitioned
+        return this
+    }
 }
 
 fn parse_same_site(value: String) http.SameSite {
@@ -358,6 +416,23 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
         return used_fallback
     }
 
+    /// Signs `value` (with optional `aad`) and attaches cookie `name` to `res`.
+    + fn set_cookie(res: http.Response, name: String, value: local &[u8], options: ?CookieOptions (null), aad: local &[u8] ("")) @threadsafe {
+        set_cookie(res, name, this.sign(value, aad), options)
+    }
+
+    /// Reads and verifies signed cookie `name` from `req` (supporting fallback secrets).
+    + fn get_cookie(req: http.Request, name: String, aad: local &[u8] ("")) String !CookieError @threadsafe {
+        let raw = req.cookie(name) ! throw .invalid("Cookie not found")
+        return this.verify(raw, aad) !>
+    }
+
+    /// Reads and verifies signed cookie `name` from a zero-copy `http.RequestView`.
+    + fn get_cookie_view(req: &http.RequestView, name: local &[u8], aad: local &[u8] ("")) String !CookieError @threadsafe {
+        let raw = req.cookie_view(name) ! throw .invalid("Cookie not found")
+        return this.verify(raw, aad) !>
+    }
+
     // Verifies signature and returns `(payload_b64, matched_fallback)`
     fn verify_split(signed: local &[u8], aad: local &[u8]) (local &[u8], bool) !CookieError @threadsafe {
         let payload_b64, sig_b64 = split_first_byte_view(signed, '.') ! {
@@ -428,18 +503,35 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
 
     /// Encrypts `value` and writes the base64url token directly into `out`, returning bytes written.
     ///
+    /// Uses a stack buffer when the sealed payload fits in 256 bytes for zero heap allocations.
     /// `out` must hold at least `CookieCipher.encrypted_size(value.length)` bytes.
     + fn encrypt_in(value: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CookieError @threadsafe {
         let needed = SELF.encrypted_size(value.length)
         if out.length < needed : panic("CookieCipher.encrypt_in: output buffer too small")
-        let sealed = crypto.seal(value, this.primary_key, aad) ! {
+        let sealed_len = sat_add_uint(value.length, COOKIE_SEAL_OVERHEAD)
+        if sealed_len <= 256 {
+            let stack_buf: [u8 x 256] = { 0... }
+            let n = crypto.seal_in(value, this.primary_key, &stack_buf, aad) ! {
+                throw .decrypt("Failed to encrypt cookie value")
+            }
+            return base64url_encode_in(&stack_buf[0 .. n], out)
+        }
+        let heap_buf = [u8]{ 0 x sealed_len }
+        let n = crypto.seal_in(value, this.primary_key, heap_buf, aad) ! {
             throw .decrypt("Failed to encrypt cookie value")
         }
-        return base64url_encode_in(sealed, out)
+        return base64url_encode_in(heap_buf.view(0, n), out)
     }
 
     /// Encrypts `value` and writes the base64url token to `out`, returning bytes written.
     + fn encrypt_into(value: local &[u8], out: io.Writer, aad: local &[u8] ("")) uint !CookieError @threadsafe {
+        let needed = SELF.encrypted_size(value.length)
+        if needed <= 256 {
+            let buf: [u8 x 256] = { 0... }
+            let n = this.encrypt_in(value, &buf, aad) !>
+            io.write_all(out, &buf[0 .. n]) ! throw .invalid("Failed to write encrypted cookie")
+            return n
+        }
         let token = this.encrypt(value, aad) !>
         io.write_all(out, token) ! throw .invalid("Failed to write encrypted cookie")
         return token.bytes
@@ -451,25 +543,72 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
         return plain
     }
 
-    /// Decrypts `token` and writes the plaintext into `out`, returning bytes written.
+    /// Decrypts `token` directly into `out`, returning bytes written.
     ///
+    /// Uses a stack buffer when the decoded ciphertext fits in 256 bytes for zero heap allocations.
     /// `out` must hold at least `CookieCipher.max_decrypted_size(token.length)` bytes.
     + fn decrypt_in(token: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CookieError @threadsafe {
-        let plain = this.decrypt(token, aad) !>
-        if out.length < plain.bytes : panic("CookieCipher.decrypt_in: output buffer too small")
-        let i: uint = 0
-        while i < plain.bytes {
-            out[i] = plain[i]
-            i++
+        let max_raw = base64url_decoded_size(token.length)
+        if max_raw <= 256 {
+            let raw_buf: [u8 x 256] = { 0... }
+            let raw_len = base64url_decode_in(token, &raw_buf) !>
+            return this.unseal_any_in(&raw_buf[0 .. raw_len], out, aad) !>
         }
-        return plain.bytes
+        let raw_buf = [u8]{ 0 x max_raw }
+        let raw_len = base64url_decode_in(token, raw_buf) !>
+        return this.unseal_any_in(raw_buf.view(0, raw_len), out, aad) !>
     }
 
     /// Decrypts `token` and writes the plaintext to `out`, returning bytes written.
     + fn decrypt_into(token: local &[u8], out: io.Writer, aad: local &[u8] ("")) uint !CookieError @threadsafe {
+        let max_plain = SELF.max_decrypted_size(token.length)
+        if max_plain <= 256 {
+            let buf: [u8 x 256] = { 0... }
+            let n = this.decrypt_in(token, &buf, aad) !>
+            io.write_all(out, &buf[0 .. n]) ! throw .invalid("Failed to write decrypted cookie")
+            return n
+        }
         let plain = this.decrypt(token, aad) !>
         io.write_all(out, plain) ! throw .invalid("Failed to write decrypted cookie")
         return plain.bytes
+    }
+
+    /// Returns true if `token` decrypts under a fallback key (not the primary key),
+    /// indicating the caller should re-encrypt and re-issue the cookie with the primary key.
+    + fn needs_rekey(token: local &[u8], aad: local &[u8] ("")) bool @threadsafe {
+        let _, used_fallback = this.decrypt_with_status(token, aad) ! return false
+        return used_fallback
+    }
+
+    /// Encrypts `value` (with optional `aad`) and attaches cookie `name` to `res`.
+    + fn set_cookie(res: http.Response, name: String, value: local &[u8], options: ?CookieOptions (null), aad: local &[u8] ("")) !CookieError @threadsafe {
+        let token = this.encrypt(value, aad) !>
+        set_cookie(res, name, token, options)
+    }
+
+    /// Reads and decrypts encrypted cookie `name` from `req` (supporting fallback keys).
+    + fn get_cookie(req: http.Request, name: String, aad: local &[u8] ("")) String !CookieError @threadsafe {
+        let raw = req.cookie(name) ! throw .invalid("Cookie not found")
+        return this.decrypt(raw, aad) !>
+    }
+
+    /// Reads and decrypts encrypted cookie `name` from a zero-copy `http.RequestView`.
+    + fn get_cookie_view(req: &http.RequestView, name: local &[u8], aad: local &[u8] ("")) String !CookieError @threadsafe {
+        let raw = req.cookie_view(name) ! throw .invalid("Cookie not found")
+        return this.decrypt(raw, aad) !>
+    }
+
+    fn unseal_any_in(sealed: local &[u8], out: local mut &[u8], aad: local &[u8]) uint !CookieError @threadsafe {
+        if sealed.length < COOKIE_SEAL_OVERHEAD : throw .decrypt("Failed to decrypt or authenticate cookie")
+        let needed = sealed.length - COOKIE_SEAL_OVERHEAD
+        if out.length < needed : panic("CookieCipher.decrypt_in: output buffer too small")
+        let primary_n = crypto.unseal_in(sealed, this.primary_key, out, aad) ! null
+        if isset(primary_n) : return primary_n
+        each this.fallback_keys as fb_key {
+            let n = crypto.unseal_in(sealed, fb_key, out, aad) ! null
+            if isset(n) : return n
+        }
+        throw .decrypt("Failed to decrypt or authenticate cookie")
     }
 
     // Decrypts and returns `(plaintext, matched_fallback)`
@@ -693,7 +832,7 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
 /// Iterates over cookies in `header` without allocating Strings or a Map.
 ///
 /// Stops early when `callback` returns `false` or after `max_cookies` entries (`0` for unlimited).
-+ fn each_cookie(header: local &[u8], callback: fn(local &[u8], local &[u8])(bool), max_cookies: uint (DEFAULT_MAX_COOKIES)) {
++ fn each_cookie(header: local &[u8], callback: local fn(local &[u8], local &[u8])(bool), max_cookies: uint (DEFAULT_MAX_COOKIES)) {
     let scanner = CookieScanner.new(header, max_cookies)
     while true {
         let pair = scanner.next() ?? break
@@ -731,9 +870,9 @@ fn compute_cookie_mac(payload_b64: local &[u8], secret: local &[u8], aad: local 
 /// Preserves `=` inside values (such as base64), strips surrounding double quotes, keeps
 /// the first occurrence when a name appears more than once, and caps the number of parsed
 /// cookies at `max_cookies` (default `DEFAULT_MAX_COOKIES`, `0` for unlimited) to prevent DoS.
-+ fn parse_cookies(header: String, max_cookies: uint (DEFAULT_MAX_COOKIES)) Map[String] {
++ fn parse_cookies(header: local &[u8], max_cookies: uint (DEFAULT_MAX_COOKIES)) Map[String] {
     let result = Map[String].new()
-    if header.bytes == 0 : return result
+    if header.length == 0 : return result
     let scanner = CookieScanner.new(header, 0)
     while true {
         if max_cookies > 0 && result.length >= max_cookies : break
@@ -817,4 +956,79 @@ fn unquote_cookie_view(value: local &[u8]) local &[u8] {
 + fn get_encrypted_cookie_view(req: &http.RequestView, name: local &[u8], key: local &[u8]) String !CookieError {
     let raw = req.cookie_view(name) ! throw .invalid("Cookie not found")
     return decrypt_cookie(raw, key, name) !>
+}
+
+/// Server-side response cookie jar that collects, deduplicates (last write wins), and
+/// flushes `Set-Cookie` headers onto an `http.Response` or `http.Headers`.
++ class ResponseCookieJar {
+    - entries: Map[String] (.{})
+    - defaults: CookieOptions (.{})
+
+    /// Creates an empty cookie jar using optional `defaults` for cookies added without explicit options.
+    + static fn new(defaults: ?CookieOptions (null)) SELF {
+        return SELF {
+            defaults: isset(defaults) ? defaults.clone() : CookieOptions {}
+        }
+    }
+
+    /// Number of queued `Set-Cookie` headers.
+    + get length: uint {
+        return this.entries.length
+    }
+
+    /// Queues a plain cookie `name=value` (replaces any earlier entry for `name`).
+    + fn set(name: String, value: String, options: ?CookieOptions (null)) SELF {
+        let opts = options ?? this.defaults
+        let formatted = opts.format(name, value)
+        if formatted.bytes > 0 : this.entries.set(name, formatted)
+        return this
+    }
+
+    /// Signs `value` using `signer` (and optional `aad`) and queues cookie `name`.
+    + fn set_signed(name: String, value: local &[u8], signer: CookieSigner, options: ?CookieOptions (null), aad: local &[u8] ("")) SELF {
+        return this.set(name, signer.sign(value, aad), options)
+    }
+
+    /// Encrypts `value` using `cipher` (and optional `aad`) and queues cookie `name`.
+    + fn set_encrypted(name: String, value: local &[u8], cipher: CookieCipher, options: ?CookieOptions (null), aad: local &[u8] ("")) SELF !CookieError {
+        let token = cipher.encrypt(value, aad) !>
+        return this.set(name, token, options)
+    }
+
+    /// Queues an expired `Set-Cookie` header to delete `name` at the browser.
+    + fn delete(name: String, options: ?CookieOptions (null)) SELF {
+        let opts = isset(options) ? options.clone() : this.defaults.clone()
+        opts.max_age = 0
+        opts.expires = time.DateTime.from_unix_seconds(0) ! null
+        let formatted = opts.format(name, "")
+        if formatted.bytes > 0 : this.entries.set(name, formatted)
+        return this
+    }
+
+    /// Returns whether a cookie named `name` is queued in this jar.
+    + fn has(name: String) bool {
+        return this.entries.has(name)
+    }
+
+    /// Removes a queued cookie from this jar without sending an expiry header.
+    + fn remove(name: String) {
+        this.entries.remove(name)
+    }
+
+    /// Removes all queued cookies from this jar.
+    + fn clear() {
+        this.entries.clear()
+    }
+
+    /// Appends all queued `Set-Cookie` headers onto `res`.
+    + fn apply(res: http.Response) {
+        this.apply_headers(res.headers)
+    }
+
+    /// Appends all queued `Set-Cookie` headers onto `headers`.
+    + fn apply_headers(headers: http.Headers) {
+        each this.entries as formatted {
+            headers.append("Set-Cookie", formatted)
+        }
+    }
 }
