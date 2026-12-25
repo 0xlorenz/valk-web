@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Security &amp; Sessions — valk-web</title>
+  <meta name="description" content="Signed &amp; encrypted cookies, pluggable and stateless sessions, CSRF, CORS, CSP nonces, sharded rate limiting, and production security hardening in valk-web." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">&lt;&gt;</span>
+          <span>valk-web</span>
+          <span class="brand-ver">v0.3</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="security.html" class="active">Security &amp; Sessions</a>
+        <a href="http.html">HTTP &amp; Assets</a>
+        <a href="https://github.com/0xlorenz/valk-web" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Overview</div>
+        <a href="index.html#install">Install &amp; Architecture</a>
+        <a href="index.html#matrix">What's Included</a>
+        <a href="index.html#quick-start">Wired Server Quick Start</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Security &amp; Sessions</div>
+        <a href="#cookies" class="active">Signed &amp; Encrypted Cookies</a>
+        <a href="#sessions">Sessions &amp; Stores</a>
+        <a href="#csrf">CSRF &amp; Fetch Metadata</a>
+        <a href="#cors">CORS Configuration</a>
+        <a href="#headers-csp">Security Headers &amp; CSP</a>
+        <a href="#rate-limiting">Rate Limiting</a>
+        <a href="#checklist">Security Checklist</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">HTTP &amp; Assets</div>
+        <a href="http.html#pipeline">Pipeline &amp; Ordering</a>
+        <a href="http.html#compression">Compression &amp; Negotiation</a>
+        <a href="http.html#caching">Asset Caching &amp; ETags</a>
+        <a href="http.html#ops">IDs, Logging, Auth &amp; Limits</a>
+        <a href="http.html#edge">Timeouts, Slashes &amp; HTTPS</a>
+        <a href="http.html#direct-handler">Simple vs. Zero-Copy APIs</a>
+        <a href="http.html#testing">Headless Handler Testing</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">API Reference</div>
+        <a href="https://github.com/0xlorenz/valk-web/blob/main/docs/api.md" target="_blank" rel="noopener">Full API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-web" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">SECURITY &amp; SESSIONS</div>
+          <h1>Cookies, Sessions &amp; Security Hardening</h1>
+          <p>
+            Defense-in-depth primitives built on <code>valk.crypto</code> — HMAC-SHA256 signed cookies, AES-256-GCM
+            encrypted cookies with AAD binding, zero-downtime key rotation, pluggable sessions, CSRF, CORS, CSP nonces,
+            and sharded rate limiting.
+          </p>
+        </div>
+
+        <!-- COOKIES -->
+        <section id="cookies" class="doc-section">
+          <div class="section-heading">
+            <h2>Signed &amp; Encrypted Cookies</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/cookies.valk" target="_blank" rel="noopener">src/cookies.valk ↗</a>
+          </div>
+          <p>
+            Construct a reusable <code>CookieSigner</code> (HMAC-SHA256) or <code>CookieCipher</code> (AES-256-GCM with fresh 12-byte random nonces) once at startup.
+            Both pre-derive keys, bind optional <strong>AAD</strong> (Associated Authenticated Data, e.g. the cookie name) to prevent cookie-swapping across fields,
+            accept <code>fallback</code> keys for zero-downtime rotation, and expose <code>needs_rekey()</code> so you can transparently re-issue cookies signed under older keys.
+          </p>
+          <p>
+            Use fluent <code>CookieOptions</code> (defaults to <code>secure: true</code>, <code>http_only: true</code>) together with
+            <code>ResponseCookieJar</code> for last-write-wins deduplication when a handler sets or clears multiple cookies.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>cookies.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use web
+use valk.http
+
+// Construct once at startup with fallback keys for zero-downtime rotation
+let signer = web.CookieSigner.new(primary_secret, .{ previous_secret }) ! panic(E.message)
+let cipher = web.CookieCipher.new(primary_enc_key, .{ previous_enc_key }) ! panic(E.message)
+
+let cookie_opts = web.CookieOptions.session()
+    .with_max_age(86400 * 30)
+    .with_same_site("Lax")
+    .with_partitioned(true)
+
+// Write multiple cookies cleanly with deduplication
+let jar = web.ResponseCookieJar.new(cookie_opts)
+jar.set_signed("uid", "user-42", signer, null, "uid")
+jar.set_encrypted("prefs", "{\"theme\":\"dark\"}", cipher, null, "prefs") ! panic(E.message)
+jar.delete("legacy_cookie")
+jar.apply(res)
+
+// Verify &amp; decrypt on later requests (accepts primary or fallback keys)
+let uid = signer.get_cookie(req, "uid", "uid") ! "guest"
+let prefs = cipher.get_cookie(req, "prefs", "prefs") ! "{}"
+
+// Transparently re-issue tokens verified by a retired fallback key:
+let raw_uid = web.find_cookie_view(req.header("cookie") ! "", "uid")
+if isset(raw_uid) && signer.needs_rekey(raw_uid, "uid") {
+    signer.set_cookie(res, "uid", uid, cookie_opts, "uid")
+}
+
+// Zero-allocation stack signing for hot paths:
+let buf: [u8 x 256] = { 0... }
+let n = signer.sign_in("user=alice", &buf, "uid")</code></pre>
+          </div>
+        </section>
+
+        <!-- SESSIONS -->
+        <section id="sessions" class="doc-section">
+          <div class="section-heading">
+            <h2>Sessions &amp; Pluggable Stores</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/session.valk" target="_blank" rel="noopener">src/session.valk ↗</a>
+          </div>
+          <p>
+            Attach <code>web.session_middleware(store, options)</code> and read the active session in any handler via <code>web.session(req)</code>.
+            <code>Session</code> allocates its random ID and map <strong>lazily on first access</strong>, so untouched anonymous requests incur zero CSPRNG syscalls and emit no <code>Set-Cookie</code> header unless <code>save_uninitialized: true</code>.
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Store</th>
+                  <th>Backing &amp; Tradeoffs</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>MemorySessionStore</code></td>
+                  <td>Thread-safe LRU-bounded in-memory store (default 100,000 entries). Great for single-node apps and tests.</td>
+                </tr>
+                <tr>
+                  <td><code>FileSessionStore</code></td>
+                  <td>Atomic temp-file + rename persistence on disk with restrictive <code>0600</code> permissions. Survives process restarts.</td>
+                </tr>
+                <tr>
+                  <td><code>CookieSessionStore</code></td>
+                  <td>Stateless AES-256-GCM encrypted cookie storage with fallback key rotation (bounded by <code>MAX_SESSION_COOKIE_BYTES</code> = 4096 B). No server state required.</td>
+                </tr>
+                <tr>
+                  <td>Custom <code>SessionStore</code></td>
+                  <td>Implement the 3-method interface (<code>load</code>, <code>save</code>, <code>delete</code>) for Redis, PostgreSQL, or SQLite.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>sessions.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use web
+use valk.http
+
+// Disk-backed sessions (or swap in MemorySessionStore / CookieSessionStore)
+let store = web.FileSessionStore.new("./var/sessions") ! panic(E.message)
+
+server.add_middleware(web.session_middleware(store, web.SessionOptions {
+    cookie_name: "app_sid"
+    secret: primary_session_secret
+    fallback_secrets: .{ previous_session_secret }
+    ttl_seconds: 86400
+    idle_timeout_seconds: 1800        // expire after 30m of inactivity
+    max_lifetime_seconds: 86400 * 7   // absolute 7-day cap even with rolling: true
+    rolling: true
+}))
+
+fn login_handler(req: http.Request) http.Response {
+    let sess = web.session(req) ?? return http.Response.empty(500)
+
+    // Always rotate session ID &amp; CSRF token on authentication / privilege change
+    sess.regenerate_id()
+    web.rotate_csrf_token(req)
+
+    sess.set("user", "alice")
+    sess.set_int("login_count", (sess.get_int("login_count") ?? 0) + 1)
+    sess.set_bool("mfa_verified", true)
+    sess.flash("notice", "Signed in as alice")
+    return http.Response.text("ok")
+}
+
+fn logout_handler(req: http.Request) http.Response {
+    let sess = web.session(req) ?? return http.Response.empty(500)
+    sess.destroy() // deletes from store and clears the session cookie
+    return http.Response.text("signed out")
+}</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Direct <code>Session.data</code> mutation:</strong> Prefer <code>sess.set(...)</code>, <code>sess.set_int(...)</code>, <code>sess.set_bool(...)</code>, <code>sess.set_json(...)</code>, and <code>sess.remove(...)</code>. If you mutate <code>sess.data</code> directly, set <code>sess.dirty = true</code> manually so the middleware persists the change.
+          </div>
+        </section>
+
+        <!-- CSRF -->
+        <section id="csrf" class="doc-section">
+          <div class="section-heading">
+            <h2>CSRF Protection &amp; Fetch Metadata</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/csrf.valk" target="_blank" rel="noopener">src/csrf.valk ↗</a>
+          </div>
+          <p>
+            <code>csrf_middleware</code> supports both <code>CsrfMode.double_submit</code> (HMAC-signed cookie with fallback secret rotation)
+            and <code>CsrfMode.synchronizer</code> (session-backed token), rejecting unsafe methods (<code>POST</code>, <code>PUT</code>, <code>PATCH</code>, <code>DELETE</code>) that lack a matching header or form field.
+            Enable <code>check_fetch_metadata: true</code> to also verify browser <code>Sec-Fetch-Site</code> / <code>Origin</code> headers and defeat subdomain cookie-tossing,
+            or use standalone cookie-less <code>cross_origin_protection_middleware</code> for modern browser-only endpoints.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>csrf.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Signed double-submit CSRF + Fetch Metadata check
+server.add_middleware(web.csrf_middleware(web.CsrfOptions {
+    mode: web.CsrfMode.double_submit
+    secret: primary_csrf_secret
+    fallback_secrets: .{ previous_csrf_secret }
+    check_fetch_metadata: true
+    exempt_prefixes: .{ "/webhooks" }
+    exempt_fn: fn(req: http.Request) bool {
+        // Exempt stateless Bearer-token API calls
+        return isset(web.bearer_token(req))
+    }
+}))
+
+// Or standalone cookie-less Fetch Metadata defense:
+server.add_middleware(web.cross_origin_protection_middleware(web.CrossOriginOptions {
+    allowed_origins: .{ "https://partner.example.com" }
+    exempt_paths: .{ "/webhooks/stripe" }
+}))
+
+// Embed tokens in server-rendered forms or SPA/HTMX &lt;meta&gt; tags:
+let html = "&lt;head&gt;" + web.csrf_meta_tag(req) + "&lt;/head&gt;"
+    + "&lt;form method=\"POST\" action=\"/settings\"&gt;"
+    + web.csrf_hidden_input(req)
+    + "&lt;button type=\"submit\"&gt;Save&lt;/button&gt;&lt;/form&gt;"</code></pre>
+          </div>
+        </section>
+
+        <!-- CORS -->
+        <section id="cors" class="doc-section">
+          <div class="section-heading">
+            <h2>CORS Configuration</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/security.valk" target="_blank" rel="noopener">src/security.valk ↗</a>
+          </div>
+          <p>
+            <code>cors_middleware</code> handles <code>OPTIONS</code> preflight requests automatically, supports exact origin allowlists or a custom <code>allow_origin_fn</code> predicate,
+            and appends <code>Vary: Origin</code> without clobbering existing <code>Vary</code> tokens (even on non-CORS requests when origin matching is dynamic, preventing CDN cache poisoning).
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>cors.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">server.add_middleware(web.cors_middleware(web.CorsOptions {
+    allowed_origins: .{ "https://app.example.com", "https://admin.example.com" }
+    // Or use a predicate for multi-tenant subdomains:
+    // allow_origin_fn: fn(origin: String) bool { return origin.ends_with(".example.com") }
+    allowed_methods: .{ "GET", "POST", "PUT", "DELETE" }
+    allowed_headers: .{ "Content-Type", "Authorization", "X-CSRF-Token" }
+    exposed_headers: .{ "X-Request-Id" }
+    allow_credentials: true
+    max_age: 600
+}))</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Never combine wildcard origins with credentials:</strong> Avoid setting <code>allowed_origins: .{ "*" }</code> together with <code>allow_credentials: true</code> on authenticated endpoints, as reflecting arbitrary origins with credentials lets any third-party site read authenticated responses. Use an explicit allowlist or strict <code>allow_origin_fn</code>.
+          </div>
+        </section>
+
+        <!-- SECURITY HEADERS & CSP -->
+        <section id="headers-csp" class="doc-section">
+          <div class="section-heading">
+            <h2>Security Headers, CSP Builder &amp; Safe Escaping</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/security.valk" target="_blank" rel="noopener">src/security.valk ↗</a>
+          </div>
+          <p>
+            Apply standard browser hardening headers with <code>security_headers_middleware</code> (route-level headers are always preserved),
+            build injection-safe policies with <code>CspBuilder.strict()</code>, and mint fresh per-request 128-bit cryptographic nonces with <code>csp_nonce_middleware</code>.
+            Escape untrusted template data with <code>web.html_escape(...)</code> and validate user-controlled return URLs with <code>web.is_safe_redirect(...)</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>headers_csp.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let csp_template = web.CspBuilder.strict()
+    .script_src(.{ "'self'", "'nonce-{nonce}'" })
+    .style_src(.{ "'self'", "'nonce-{nonce}'" })
+    .img_src(.{ "'self'", "data:", "https://cdn.example.com" })
+    .connect_src(.{ "'self'", "https://api.example.com" })
+    .upgrade_insecure_requests()
+    .report_uri("/csp-report")
+    .build()
+
+server.add_middleware(web.security_headers_middleware(web.SecurityHeaders {
+    referrer_policy: "strict-origin-when-cross-origin"
+    permissions_policy: "camera=(), microphone=(), geolocation=()"
+    cross_origin_opener_policy: "same-origin"
+    cross_origin_resource_policy: "same-origin"
+}))
+
+server.add_middleware(web.csp_nonce_middleware(web.CspNonceOptions {
+    policy_template: csp_template
+    report_only: false
+}))
+
+// Inside an HTML handler:
+let nonce = web.csp_nonce(req) ?? ""
+let next_param = req.query_param("next") ! "/"
+let safe_next = web.is_safe_redirect(next_param) ? next_param : "/"
+let html = "&lt;p&gt;Hello, " + web.html_escape(username) + "&lt;/p&gt;"
+    + "&lt;script nonce=\"" + nonce + "\"&gt;initApp();&lt;/script&gt;"</code></pre>
+          </div>
+        </section>
+
+        <!-- RATE LIMITING -->
+        <section id="rate-limiting" class="doc-section">
+          <div class="section-heading">
+            <h2>Rate Limiting</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/ratelimit.valk" target="_blank" rel="noopener">src/ratelimit.valk ↗</a>
+          </div>
+          <p>
+            <code>RateLimiter</code> uses 16 lock-striped shards with bounded LRU eviction (preventing unbounded memory growth under IP-flood attacks) and supports three algorithms:
+            <code>fixed_window</code>, <code>sliding_window</code>, and <code>token_bucket</code> (with configurable <code>burst</code>).
+            Share one limiter across routes with <code>rate_limit_middleware_with</code>, assign higher costs to expensive mutations via <code>cost_fn</code>,
+            emit IETF <code>RateLimit-*</code> + <code>Retry-After</code> headers, or implement the <code>RateLimitStore</code> interface for distributed Redis quotas.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>ratelimit.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let limiter = web.RateLimiter.new(
+    60,                                   // max_requests per window
+    60000,                                // window_ms (60s)
+    100000,                               // max_entries (LRU cap)
+    web.RateLimitStrategy.token_bucket,
+    15                                    // burst capacity
+)
+
+server.add_middleware(web.rate_limit_middleware_with(limiter, web.RateLimitOptions {
+    standard_headers: true                // IETF RateLimit-Limit / Remaining / Reset
+    legacy_headers: true                  // X-RateLimit-*
+    key_fn: web.rate_limit_key_ip_and_path(web.ClientIpOptions {
+        trust_proxy: true
+        client_ip_header: "CF-Connecting-IP"
+    })
+    // Or key by API key with IP fallback:
+    // key_fn: web.rate_limit_key_header("X-API-Key", true)
+    cost_fn: fn(req: http.Request) uint {
+        return req.method == "POST" ? 5 : 1
+    }
+    skip_fn: fn(req: http.Request) bool {
+        return req.path == "/healthz"
+    }
+}))</code></pre>
+          </div>
+        </section>
+
+        <!-- PRODUCTION SECURITY CHECKLIST -->
+        <section id="checklist" class="doc-section">
+          <div class="section-heading">
+            <h2>Production Security Checklist &amp; Threat Notes</h2>
+          </div>
+          <p>Review these deployment invariants before exposing a <code>valk.http</code> service to the public internet:</p>
+
+          <ul class="simple-list">
+            <li><strong>Reverse proxy IP spoofing (<code>trust_proxy</code>):</strong> Only set <code>trust_proxy: true</code> when deployed behind a trusted reverse proxy (Nginx, Caddy, ALB, Cloudflare). Configure <code>trusted_proxies</code>, count hops from the right via <code>trusted_hops</code> (default <code>1</code>), or use a proxy-overwritten <code>client_ip_header</code> (e.g. <code>"CF-Connecting-IP"</code> or <code>"X-Real-IP"</code>) so clients cannot spoof leftmost <code>X-Forwarded-For</code> values to bypass rate limits.</li>
+            <li><strong>Session fixation &amp; CSRF rotation:</strong> Always call <code>sess.regenerate_id()</code> and <code>web.rotate_csrf_token(req)</code> whenever authentication state or privilege level changes (login, MFA verification, password reset).</li>
+            <li><strong>CORS credentials:</strong> Never pair <code>allowed_origins: .{ "*" }</code> with <code>allow_credentials: true</code> on authenticated routes; enumerate trusted origins explicitly or validate in <code>allow_origin_fn</code>.</li>
+            <li><strong>Host-header &amp; open redirects:</strong> Always set <code>allowed_hosts</code> on <code>https_redirect_middleware</code> so attackers cannot poison <code>Host</code> / <code>X-Forwarded-Host</code> redirect targets, and validate every user-supplied redirect parameter with <code>web.is_safe_redirect(target)</code>.</li>
+            <li><strong>Zero-downtime secret rotation:</strong> Load new keys as primary and move retired keys into <code>fallback</code> / <code>fallback_secrets</code> across <code>CookieSigner</code>, <code>CookieCipher</code>, <code>CookieSessionStore</code>, <code>SessionOptions</code>, and <code>CsrfOptions</code>. Remove retired keys only after cookie TTLs elapse.</li>
+            <li><strong>Direct <code>Session.data</code> edits:</strong> Mutating <code>sess.data</code> directly does not flip <code>sess.dirty</code>; use <code>sess.set</code> / <code>sess.remove</code> or mark <code>sess.dirty = true</code> explicitly.</li>
+            <li><strong>Local plain-HTTP testing:</strong> <code>CookieOptions</code> enforces <code>secure: true</code> by default. Pass <code>cookie: web.CookieOptions.insecure_dev()</code> strictly in non-TLS dev/test environments, never in production.</li>
+          </ul>
+
+          <div class="page-pager">
+            <a href="index.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Overview &amp; Quick Start</span>
+            </a>
+            <a href="http.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">HTTP &amp; Assets</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

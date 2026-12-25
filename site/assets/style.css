@@ -541,6 +541,102 @@ pre code {
   overflow-x: auto;
 }
 
+/* Calm Data Tables */
+.table-wrap {
+  margin: 20px 0 24px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-code);
+}
+
+.doc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.89rem;
+  text-align: left;
+}
+
+.doc-table th {
+  background: var(--bg-surface);
+  color: var(--text);
+  font-weight: 600;
+  font-size: 0.79rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.doc-table td {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  vertical-align: top;
+}
+
+.doc-table tr:last-child td {
+  border-bottom: none;
+}
+
+.doc-table td:first-child {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.doc-table td a {
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+/* Ordered Pipeline Stack */
+.order-list {
+  list-style: none;
+  margin: 18px 0 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-code);
+  overflow: hidden;
+}
+
+.order-list li {
+  display: grid;
+  grid-template-columns: 32px 190px 1fr;
+  gap: 12px;
+  align-items: baseline;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.89rem;
+  color: var(--text-muted);
+}
+
+.order-list li:last-child {
+  border-bottom: none;
+}
+
+.order-num {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.order-layer {
+  color: var(--text);
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .order-list li {
+    grid-template-columns: 28px 1fr;
+  }
+  .order-desc {
+    grid-column: 2;
+  }
+}
+
 /* Calm Note Box */
 .note {
   margin: 20px 0 0;

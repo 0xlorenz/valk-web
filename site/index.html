@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>valk-web — Documentation &amp; Cookbook</title>
-  <meta name="description" content="Pure-Valk HTTP middleware and security utilities documentation with a step-by-step guide and cookbook." />
+  <title>valk-web — HTTP Middleware &amp; Security Toolkit for Valk</title>
+  <meta name="description" content="Production security and HTTP middleware toolkit for valk.http: cookies, sessions, CSRF, CORS, CSP, rate limiting, compression, caching, and zero-copy pipelines." />
   <link rel="stylesheet" href="assets/style.css" />
 </head>
 <body>
@@ -20,8 +20,8 @@
       </div>
       <nav class="topbar-nav">
         <a href="index.html" class="active">Overview</a>
-        <a href="tutorial.html">Guide</a>
-        <a href="gallery.html">Cookbook</a>
+        <a href="security.html">Security &amp; Sessions</a>
+        <a href="http.html">HTTP &amp; Assets</a>
         <a href="https://github.com/0xlorenz/valk-web" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
       </nav>
     </div>
@@ -30,36 +30,34 @@
   <div class="shell">
     <aside class="sidebar" aria-label="Documentation navigation">
       <div class="nav-group">
-        <div class="nav-group-title">Start Here</div>
-        <a href="index.html" class="active">Overview &amp; Install</a>
+        <div class="nav-group-title">Overview</div>
+        <a href="#install" class="active">Install &amp; Architecture</a>
+        <a href="#matrix">What's Included</a>
+        <a href="#quick-start">Wired Server Quick Start</a>
       </div>
       <div class="nav-group">
-        <div class="nav-group-title">Step-by-Step Guide</div>
-        <a href="tutorial.html#setup"><span class="step-n">0</span> Project Setup</a>
-        <a href="tutorial.html#step-1"><span class="step-n">1</span> Middleware Pipeline</a>
-        <a href="tutorial.html#step-2"><span class="step-n">2</span> Cookies &amp; Sessions</a>
-        <a href="tutorial.html#step-3"><span class="step-n">3</span> Security Middleware</a>
-        <a href="tutorial.html#step-4"><span class="step-n">4</span> Compression &amp; Caching</a>
-        <a href="tutorial.html#step-5"><span class="step-n">5</span> Testing &amp; Hardening</a>
+        <div class="nav-group-title">Security &amp; Sessions</div>
+        <a href="security.html#cookies">Signed &amp; Encrypted Cookies</a>
+        <a href="security.html#sessions">Sessions &amp; Stores</a>
+        <a href="security.html#csrf">CSRF &amp; Fetch Metadata</a>
+        <a href="security.html#cors">CORS Configuration</a>
+        <a href="security.html#headers-csp">Security Headers &amp; CSP</a>
+        <a href="security.html#rate-limiting">Rate Limiting</a>
+        <a href="security.html#checklist">Security Checklist</a>
       </div>
       <div class="nav-group">
-        <div class="nav-group-title">Cookbook</div>
-        <a href="gallery.html#cookies">Signed &amp; Encrypted Cookies</a>
-        <a href="gallery.html#sessions">Sessions &amp; Flash</a>
-        <a href="gallery.html#csrf">CSRF &amp; Fetch Metadata</a>
-        <a href="gallery.html#cors-headers">CORS &amp; Security Headers</a>
-        <a href="gallery.html#csp">CSP Builder &amp; Nonces</a>
-        <a href="gallery.html#ratelimit">Rate Limiting</a>
-        <a href="gallery.html#negotiation">Content Negotiation</a>
-        <a href="gallery.html#caching">ETags &amp; HTTP Caching</a>
-        <a href="gallery.html#compression-limits">Compression &amp; Limits</a>
-        <a href="gallery.html#routing-timeouts">Timeouts, Slashes &amp; HTTPS</a>
-        <a href="gallery.html#observability-auth">Logging, IDs &amp; Auth</a>
-        <a href="gallery.html#direct-handler">Zero-Copy DirectHandler</a>
+        <div class="nav-group-title">HTTP &amp; Assets</div>
+        <a href="http.html#pipeline">Pipeline &amp; Ordering</a>
+        <a href="http.html#compression">Compression &amp; Negotiation</a>
+        <a href="http.html#caching">Asset Caching &amp; ETags</a>
+        <a href="http.html#ops">IDs, Logging, Auth &amp; Limits</a>
+        <a href="http.html#edge">Timeouts, Slashes &amp; HTTPS</a>
+        <a href="http.html#direct-handler">Simple vs. Zero-Copy APIs</a>
+        <a href="http.html#testing">Headless Handler Testing</a>
       </div>
       <div class="nav-group">
-        <div class="nav-group-title">Reference</div>
-        <a href="https://github.com/0xlorenz/valk-web/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <div class="nav-group-title">API Reference</div>
+        <a href="https://github.com/0xlorenz/valk-web/blob/main/docs/api.md" target="_blank" rel="noopener">Full API Reference ↗</a>
         <a href="https://github.com/0xlorenz/valk-web" target="_blank" rel="noopener">GitHub Repo ↗</a>
       </div>
     </aside>
@@ -67,75 +65,124 @@
     <main class="content">
       <div class="prose">
         <div class="doc-head">
-          <div class="doc-kicker">GETTING STARTED</div>
+          <div class="doc-kicker">VALK HTTP MIDDLEWARE &amp; SECURITY</div>
           <h1>valk-web</h1>
           <p>
-            Production-ready HTTP middleware and security utilities in pure Valk — signed &amp; encrypted cookies,
-            pluggable and stateless sessions, CSRF, CORS, CSP, sharded rate limiting, compression, conditional caching,
-            and zero-copy <code>DirectHandler</code> pipelines with zero external dependencies and zero <code>@unsafe</code> blocks.
+            Production security and HTTP middleware for <code>valk.http</code> — signed &amp; encrypted cookies,
+            pluggable &amp; stateless sessions, CSRF, CORS, CSP nonces, sharded rate limiting, response compression,
+            ETag caching, and zero-copy <code>DirectHandler</code> pipelines in pure Valk with zero external dependencies and zero <code>@unsafe</code> blocks.
           </p>
           <div class="btn-row">
-            <a href="tutorial.html" class="btn btn-primary">Start the Step-by-Step Guide &rarr;</a>
-            <a href="gallery.html" class="btn btn-secondary">Browse Cookbook</a>
+            <a href="security.html" class="btn btn-primary">Security &amp; Sessions &rarr;</a>
+            <a href="http.html" class="btn btn-secondary">HTTP &amp; Assets &rarr;</a>
           </div>
         </div>
 
-        <section class="doc-section">
+        <section id="install" class="doc-section">
           <div class="section-heading">
-            <h2>1. Install</h2>
+            <h2>Install &amp; Architecture</h2>
           </div>
-          <p>Requires Valk <code>0.12.0</code> or newer. Add <code>valk-web</code> to your project with <code>vman</code>:</p>
+          <p>Requires Valk <code>0.12.0</code> or newer. Install <code>valk-web</code> with <code>vman</code>:</p>
 
           <div class="cmd-row">
             <span class="cmd-text"><span class="prompt">$</span>vman install github.com/0xlorenz/valk-web</span>
             <button type="button" class="copy-btn" data-copy="vman install github.com/0xlorenz/valk-web">Copy</button>
           </div>
 
-          <p>Built directly on the Valk standard library (<code>valk.http</code>, <code>valk.crypto</code>, <code>valk.compress</code>), every feature ships in two safe tiers:</p>
+          <p>
+            Built directly on the Valk standard library (<code>valk.http</code>, <code>valk.crypto</code>, <code>valk.compress</code>),
+            <code>valk-web</code> exports everything under the <code>web</code> namespace across two safe API tiers:
+          </p>
           <ul class="simple-list">
-            <li><strong>Ergonomic middleware &amp; helpers</strong> — Plug straight into <code>http.Server</code> or <code>http.Router</code> via <code>server.add_middleware(...)</code>, <code>web.Pipeline</code>, or <code>web.chain(...)</code>.</li>
-            <li><strong>Zero-copy &amp; buffer-reusing APIs</strong> — Stack/writer <code>*_in</code> / <code>*_into</code> formatters, borrowed <code>*_view</code> parsers, and <code>DirectPipeline</code> middleware for high-throughput <code>http.DirectHandler</code> endpoints.</li>
+            <li><strong>Ergonomic middleware</strong> — Plug straight into <code>http.Server</code> via <code>server.add_middleware(...)</code> or compose route-scoped stacks with <code>web.Pipeline</code> and <code>web.chain(...)</code>.</li>
+            <li><strong>Zero-copy hot paths</strong> — Stack/writer <code>*_in</code> &amp; <code>*_into</code> formatters, borrowed <code>*_view</code> parsers, and <code>web.DirectPipeline</code> middleware for allocation-free <code>http.DirectHandler</code> endpoints.</li>
           </ul>
         </section>
 
-        <section class="doc-section">
+        <section id="matrix" class="doc-section">
           <div class="section-heading">
-            <h2>2. Read in Order</h2>
+            <h2>What's Included — Middleware at a Glance</h2>
           </div>
-          <p>Everything in these docs is organized into two clear sections — plus the generated API reference:</p>
+          <p>Pick only the layers your service needs. Every middleware preserves route-level header overrides and merges multi-valued <code>Vary</code> headers cleanly.</p>
 
-          <div class="path-list">
-            <a href="tutorial.html" class="path-item">
-              <div>
-                <h3>Part 1 — Step-by-Step Guide</h3>
-                <p>Assemble a hardened web application from scratch in 5 steps: Middleware Pipelines, Cookies &amp; Sessions, Security Middleware, Compression &amp; Caching, and Testing &amp; Hardening.</p>
-              </div>
-              <span class="path-arrow">&rarr;</span>
-            </a>
-
-            <a href="gallery.html" class="path-item">
-              <div>
-                <h3>Part 2 — Middleware &amp; Utilities Cookbook</h3>
-                <p>Copyable, focused Valk snippets for every middleware and utility in <code>valk-web</code>, filterable by topic.</p>
-              </div>
-              <span class="path-arrow">&rarr;</span>
-            </a>
-
-            <a href="https://github.com/0xlorenz/valk-web/blob/main/docs/api.md" class="path-item" target="_blank" rel="noopener">
-              <div>
-                <h3>Part 3 — Full API Reference</h3>
-                <p>Auto-generated signatures and doc comments for every class, interface, enum, and function in <code>valk-web</code>.</p>
-              </div>
-              <span class="path-arrow">↗</span>
-            </a>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Middleware / Utility</th>
+                  <th>What it handles</th>
+                  <th>Docs</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Cookies</strong><br /><code>CookieSigner</code>, <code>CookieCipher</code>, <code>ResponseCookieJar</code></td>
+                  <td>HMAC-SHA256 signing &amp; AES-256-GCM encryption with AAD binding, zero-downtime key rotation, deduplicated <code>Set-Cookie</code> headers, and zero-copy cookie scanning.</td>
+                  <td><a href="security.html#cookies">Cookies &rarr;</a></td>
+                </tr>
+                <tr>
+                  <td><strong>Sessions &amp; Flash</strong><br /><code>session_middleware</code>, <code>*SessionStore</code></td>
+                  <td>Lazy-allocated typed sessions, one-time flash messages, idle + absolute timeouts, and <code>Memory</code>, atomic <code>File</code>, stateless <code>Cookie</code>, or custom stores.</td>
+                  <td><a href="security.html#sessions">Sessions &rarr;</a></td>
+                </tr>
+                <tr>
+                  <td><strong>CSRF &amp; Fetch Metadata</strong><br /><code>csrf_middleware</code>, <code>cross_origin_protection_middleware</code></td>
+                  <td>Signed double-submit or synchronizer tokens, HTML form/meta helpers, token rotation on login, and cookie-less <code>Sec-Fetch-Site</code> / <code>Origin</code> defense.</td>
+                  <td><a href="security.html#csrf">CSRF &rarr;</a></td>
+                </tr>
+                <tr>
+                  <td><strong>CORS</strong><br /><code>cors_middleware</code>, <code>cors_preflight_direct_middleware</code></td>
+                  <td>Exact origin lists or dynamic predicates, credentialed requests, preflight caching, and spec-compliant <code>Vary: Origin</code>.</td>
+                  <td><a href="security.html#cors">CORS &rarr;</a></td>
+                </tr>
+                <tr>
+                  <td><strong>Security Headers &amp; CSP</strong><br /><code>security_headers_middleware</code>, <code>CspBuilder</code>, <code>csp_nonce_middleware</code></td>
+                  <td>HSTS, <code>X-Frame-Options</code>, COOP/CORP, injection-safe CSP composition with per-request nonces, <code>html_escape</code>, and <code>is_safe_redirect</code>.</td>
+                  <td><a href="security.html#headers-csp">Headers &amp; CSP &rarr;</a></td>
+                </tr>
+                <tr>
+                  <td><strong>Rate Limiting</strong><br /><code>rate_limit_middleware</code>, <code>RateLimiter</code></td>
+                  <td>16-shard LRU-bounded <code>fixed_window</code>, <code>sliding_window</code>, and <code>token_bucket</code> (with burst), weighted costs, IETF <code>RateLimit-*</code> headers, and custom stores.</td>
+                  <td><a href="security.html#rate-limiting">Rate Limit &rarr;</a></td>
+                </tr>
+                <tr>
+                  <td><strong>Pipeline Composition</strong><br /><code>Pipeline</code>, <code>DirectPipeline</code>, <code>chain</code></td>
+                  <td>Global, segment-boundary prefix-scoped (<code>add_prefix</code>), and predicate-guarded (<code>add_if</code>) middleware chains for <code>Handler</code> and <code>DirectHandler</code>.</td>
+                  <td><a href="http.html#pipeline">Pipeline &rarr;</a></td>
+                </tr>
+                <tr>
+                  <td><strong>Compression &amp; Negotiation</strong><br /><code>compress_middleware</code>, <code>accepts*</code></td>
+                  <td>Negotiated <code>zstd</code>, <code>gzip</code>, and <code>deflate</code> responses with strong-ETag weakening plus zero-allocation RFC 9110 <code>Accept</code> / <code>Accept-Language</code> / <code>Accept-Encoding</code>.</td>
+                  <td><a href="http.html#compression">Compression &rarr;</a></td>
+                </tr>
+                <tr>
+                  <td><strong>Asset Caching &amp; ETags</strong><br /><code>etag_middleware</code>, <code>conditional_middleware</code>, <code>cache_control_middleware</code></td>
+                  <td>SHA-256 strong/weak ETags, automatic <code>304 Not Modified</code>, <code>If-Match</code> <code>412</code> optimistic concurrency preconditions, and scoped <code>Cache-Control</code> / <code>no-store</code>.</td>
+                  <td><a href="http.html#caching">Caching &rarr;</a></td>
+                </tr>
+                <tr>
+                  <td><strong>IDs, Logging, Auth &amp; Limits</strong><br /><code>request_id</code>, <code>logger</code>, <code>basic/bearer_auth</code>, <code>body_limit</code></td>
+                  <td>128-bit request ID propagation, structured <code>AccessLogEntry</code> sinks, constant-time Basic &amp; Bearer authentication, and <code>413 Payload Too Large</code> caps.</td>
+                  <td><a href="http.html#ops">Ops &amp; Auth &rarr;</a></td>
+                </tr>
+                <tr>
+                  <td><strong>Timeouts &amp; Edge Routing</strong><br /><code>timeout</code>, <code>trailing_slash</code>, <code>https_redirect</code></td>
+                  <td>Cooperative <code>sync.CancelToken</code> request deadlines (<code>504</code>), safe trailing-slash canonicalization, and host-allowlisted HTTPS redirects behind reverse proxies.</td>
+                  <td><a href="http.html#edge">Edge &rarr;</a></td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </section>
 
-        <section class="doc-section">
+        <section id="quick-start" class="doc-section">
           <div class="section-heading">
-            <h2>3. Minimal Example</h2>
+            <h2>Wired Server Quick Start</h2>
           </div>
-          <p>Attach request IDs, structured logging, security headers, CORS, rate limiting, sessions, and CSRF protection to any <code>valk.http.Server</code>:</p>
+          <p>
+            Middleware registered first runs <strong>outermost</strong>. Wire edge/observability layers first,
+            then security headers, CORS, rate limiting, compression, sessions, and CSRF closest to your route handler:
+          </p>
 
           <div class="code-block">
             <div class="code-header">
@@ -152,6 +199,7 @@ fn main() {
         let sess = web.session(req) ?? return http.Response.empty(500)
 
         if req.method == "POST" && req.path == "/login" {
+            // Rotate session ID and CSRF token on privilege change
             sess.regenerate_id()
             web.rotate_csrf_token(req)
             sess.set("user", "alice")
@@ -162,27 +210,37 @@ fn main() {
         let user = sess.get("user") ?? "guest"
         let notice = sess.get_flash("notice") ?? ""
         return http.Response.html(
-            web.html_escape(user + " " + notice) + web.csrf_hidden_input(req)
+            "&lt;p&gt;" + web.html_escape(user + " " + notice) + "&lt;/p&gt;"
+            + "&lt;form method=\"POST\" action=\"/login\"&gt;" + web.csrf_hidden_input(req) + "&lt;/form&gt;"
         )
     })
 
+    // Recommended outermost -&gt; innermost middleware order:
     server.add_middleware(web.request_id_middleware())
-    server.add_middleware(web.logger_middleware())
+    server.add_middleware(web.logger_middleware(web.LoggerOptions {
+        skip_fn: fn(req: http.Request) bool { return req.path == "/healthz" }
+    }))
+    server.add_middleware(web.body_limit_middleware(web.BodyLimitOptions {
+        max_bytes: 1024 * 1024
+    }))
     server.add_middleware(web.security_headers_middleware())
     server.add_middleware(web.cors_middleware(web.CorsOptions {
         allowed_origins: .{ "https://app.example.com" }
         allow_credentials: true
     }))
     server.add_middleware(web.rate_limit_middleware(web.RateLimitOptions {
-        max_requests: 100
+        max_requests: 120
         window_seconds: 60
         strategy: web.RateLimitStrategy.sliding_window
+        standard_headers: true
     }))
+    server.add_middleware(web.compress_middleware())
     server.add_middleware(web.session_middleware(store, web.SessionOptions {
         secret: "change-me-in-production"
     }))
     server.add_middleware(web.csrf_middleware(web.CsrfOptions {
         secret: "change-me-too"
+        check_fetch_metadata: true
     }))
 
     server.start(4) ! panic(E.message)
@@ -190,13 +248,13 @@ fn main() {
           </div>
 
           <div class="note">
-            <strong>Local plain-HTTP testing:</strong> <code>CookieOptions</code> defaults to <code>secure: true</code>. Pass <code>cookie: web.CookieOptions.insecure_dev()</code> when developing over plain HTTP on non-localhost hosts where browsers drop <code>Secure</code> cookies.
+            <strong>Plain-HTTP local development:</strong> <code>CookieOptions</code> defaults to <code>secure: true</code>. Pass <code>cookie: web.CookieOptions.insecure_dev()</code> when testing over plain HTTP on non-localhost hosts where browsers drop <code>Secure</code> cookies.
           </div>
 
           <div class="page-pager">
-            <a href="tutorial.html" class="pager-link next">
+            <a href="security.html" class="pager-link next">
               <span class="pager-dir">Next &rarr;</span>
-              <span class="pager-title">Step-by-Step Guide</span>
+              <span class="pager-title">Security &amp; Sessions</span>
             </a>
           </div>
         </section>

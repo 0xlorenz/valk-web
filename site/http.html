@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HTTP &amp; Assets — valk-web</title>
+  <meta name="description" content="Middleware pipelines, execution order, compression, content negotiation, static asset caching, ETags, observability, zero-copy DirectHandler APIs, and headless testing in valk-web." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">&lt;&gt;</span>
+          <span>valk-web</span>
+          <span class="brand-ver">v0.3</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="security.html">Security &amp; Sessions</a>
+        <a href="http.html" class="active">HTTP &amp; Assets</a>
+        <a href="https://github.com/0xlorenz/valk-web" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Overview</div>
+        <a href="index.html#install">Install &amp; Architecture</a>
+        <a href="index.html#matrix">What's Included</a>
+        <a href="index.html#quick-start">Wired Server Quick Start</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Security &amp; Sessions</div>
+        <a href="security.html#cookies">Signed &amp; Encrypted Cookies</a>
+        <a href="security.html#sessions">Sessions &amp; Stores</a>
+        <a href="security.html#csrf">CSRF &amp; Fetch Metadata</a>
+        <a href="security.html#cors">CORS Configuration</a>
+        <a href="security.html#headers-csp">Security Headers &amp; CSP</a>
+        <a href="security.html#rate-limiting">Rate Limiting</a>
+        <a href="security.html#checklist">Security Checklist</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">HTTP &amp; Assets</div>
+        <a href="#pipeline" class="active">Pipeline &amp; Ordering</a>
+        <a href="#compression">Compression &amp; Negotiation</a>
+        <a href="#caching">Asset Caching &amp; ETags</a>
+        <a href="#ops">IDs, Logging, Auth &amp; Limits</a>
+        <a href="#edge">Timeouts, Slashes &amp; HTTPS</a>
+        <a href="#direct-handler">Simple vs. Zero-Copy APIs</a>
+        <a href="#testing">Headless Handler Testing</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">API Reference</div>
+        <a href="https://github.com/0xlorenz/valk-web/blob/main/docs/api.md" target="_blank" rel="noopener">Full API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-web" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">HTTP &amp; ASSETS</div>
+          <h1>Pipeline, Compression, Asset Caching &amp; Testing</h1>
+          <p>
+            Compose layered middleware stacks with clear execution order, compress responses with <code>zstd</code>/<code>gzip</code>/<code>deflate</code>,
+            cache static assets and dynamic resources with SHA-256 ETags and <code>304 Not Modified</code>, instrument requests,
+            scale hot paths with zero-copy <code>DirectPipeline</code>, and verify everything in headless Valk tests.
+          </p>
+        </div>
+
+        <!-- PIPELINE & ORDERING -->
+        <section id="pipeline" class="doc-section">
+          <div class="section-heading">
+            <h2>Composing the Middleware Pipeline &amp; Execution Order</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/web.valk" target="_blank" rel="noopener">src/web.valk ↗</a>
+          </div>
+          <p>
+            Every standard middleware has the signature <code>atomic fn(Request, Handler) Response</code>.
+            Attach global middleware via <code>server.add_middleware(...)</code> or build scoped chains with <code>web.Pipeline</code>
+            (<code>add</code>, <code>add_prefix</code>, <code>add_if</code>, <code>build</code>), <code>web.chain(...)</code>, and <code>web.apply(...)</code>.
+            The <strong>first</strong> middleware added runs <strong>outermost</strong>.
+          </p>
+
+          <ol class="order-list">
+            <li><span class="order-num">01</span><span class="order-layer">HTTPS &amp; Slash Normalization</span><span class="order-desc">Redirect plain HTTP and canonicalize paths before allocating sessions or doing work.</span></li>
+            <li><span class="order-num">02</span><span class="order-layer">Request ID &amp; Access Logger</span><span class="order-desc">Assign <code>X-Request-Id</code> and wrap the full lifecycle so even 401/403/429/504 responses are logged with latency.</span></li>
+            <li><span class="order-num">03</span><span class="order-layer">Timeouts &amp; Body Limits</span><span class="order-desc">Reject oversized payloads (<code>413</code>) early and attach a cooperative <code>sync.CancelToken</code> deadline.</span></li>
+            <li><span class="order-num">04</span><span class="order-layer">Security Headers, CSP &amp; CORS</span><span class="order-desc">Answer CORS preflights quickly and ensure error responses still carry security &amp; CORS headers.</span></li>
+            <li><span class="order-num">05</span><span class="order-layer">Rate Limiting</span><span class="order-desc">Throttle abusive traffic before hitting session stores, compression, or application handlers.</span></li>
+            <li><span class="order-num">06</span><span class="order-layer">Compression &amp; Caching</span><span class="order-desc">Place <code>compress_middleware</code> outside <code>etag_middleware</code> / <code>cache_control_middleware</code> so <code>304</code> skips compression and strong ETags are weakened automatically.</span></li>
+            <li><span class="order-num">07</span><span class="order-layer">Sessions &amp; Auth</span><span class="order-desc">Load session state or verify Basic/Bearer credentials only for permitted, rate-checked requests.</span></li>
+            <li><span class="order-num">08</span><span class="order-layer">CSRF Protection</span><span class="order-desc">Run inside <code>session_middleware</code> (required for <code>CsrfMode.synchronizer</code>) and right before your route handler.</span></li>
+          </ol>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>pipeline.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use web
+use valk.http
+
+fn build_app(router_handler: web.Handler) web.Handler {
+    return web.Pipeline.new()
+        .add(web.request_id_middleware())
+        .add(web.logger_middleware(web.LoggerOptions {
+            skip_fn: fn(req: http.Request) bool { return req.path == "/healthz" }
+        }))
+        .add(web.timeout_middleware(web.TimeoutOptions { timeout_ms: 10000 }))
+        // Prefix-scoped middlewares match on segment boundaries:
+        .add_prefix("/api", web.body_limit_middleware(web.BodyLimitOptions {
+            max_bytes: 1024 * 1024
+        }))
+        .add_prefix("/api", web.no_store_middleware())
+        .add_prefix("/assets", web.cache_control_middleware("public, max-age=31536000, immutable"))
+        // Predicate-guarded middleware:
+        .add_if(
+            fn(req: http.Request) bool { return req.path.starts_with("/admin") },
+            web.basic_auth_middleware(web.BasicAuthOptions {
+                realm: "Admin"
+                users: Map[String]{ "admin" => admin_password }
+            })
+        )
+        .build(router_handler)
+}</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Segment-boundary prefix matching:</strong> <code>add_prefix("/api", ...)</code> and <code>web.middleware_for_prefix("/api", ...)</code> match <code>/api</code> and <code>/api/users</code>, but never accidentally match <code>/apiv2</code>.
+          </div>
+        </section>
+
+        <!-- COMPRESSION & NEGOTIATION -->
+        <section id="compression" class="doc-section">
+          <div class="section-heading">
+            <h2>Response Compression &amp; Content Negotiation</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/negotiate.valk" target="_blank" rel="noopener">src/negotiate.valk ↗</a>
+          </div>
+          <p>
+            <code>compress_middleware</code> negotiates <code>zstd</code>, <code>gzip</code>, or <code>deflate</code> against <code>Accept-Encoding</code>,
+            adds <code>Vary: Accept-Encoding</code>, weakens strong ETags (<code>"..."</code> &rarr; <code>W/"..."</code>) on compressed representations,
+            and automatically skips bodies smaller than <code>min_bytes</code>, already-compressed media types (<code>image/*</code>, <code>video/*</code>, etc.),
+            and responses carrying <code>Cache-Control: no-transform</code>.
+          </p>
+          <p>
+            For API and multilingual routes, use zero-allocation RFC 9110 quality-value negotiation:
+            <code>accepts</code>, <code>accepts_language</code> (with BCP 47 prefix matching), and <code>accepts_encoding</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>compression_and_negotiate.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">server.add_middleware(web.compress_middleware(web.CompressOptions {
+    encodings: .{ "zstd", "gzip", "deflate" }
+    min_bytes: 512
+    skip_fn: fn(req: http.Request) bool {
+        return req.path.starts_with("/stream")
+    }
+}))
+
+// Inside a handler: negotiate representation &amp; language cleanly
+fn status_handler(req: http.Request) http.Response {
+    let media = web.accepts(req, .{ "application/json", "text/html", "text/plain" })
+    if !isset(media) {
+        return http.Response.text("Not Acceptable", 406)
+    }
+
+    let lang = web.accepts_language(req, .{ "en-US", "fr-FR", "de" }) ?? "en-US"
+    let res = media == "text/html"
+        ? http.Response.html("&lt;h1&gt;Status: OK (" + lang + ")&lt;/h1&gt;")
+        : http.Response.json("{\"status\":\"ok\",\"lang\":\"" + lang + "\"}")
+    res.add_header("Vary", "Accept, Accept-Language")
+    return res
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- ASSET CACHING, ETAGS & PRECONDITIONS -->
+        <section id="caching" class="doc-section">
+          <div class="section-heading">
+            <h2>Asset Caching, ETags &amp; Conditional Preconditions</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/cache.valk" target="_blank" rel="noopener">src/cache.valk ↗</a>
+          </div>
+          <p>
+            Pair your <code>valk.http</code> asset routes with <code>cache_control_middleware</code>, <code>etag_middleware</code>, and <code>conditional_middleware</code>:
+            <code>etag_middleware</code> computes fast 128-bit SHA-256 ETags on <code>200 OK</code> <code>GET</code>/<code>HEAD</code> responses and short-circuits matching
+            <code>If-None-Match</code> / <code>If-Modified-Since</code> requests to <code>304 Not Modified</code>.
+            When a file or asset route sets its own <code>ETag</code> or <code>Last-Modified</code> header, use <code>conditional_middleware()</code> so you avoid hashing the body twice.
+          </p>
+          <p>
+            For optimistic concurrency on <code>PUT</code>/<code>PATCH</code> APIs, call <code>web.precondition_failed(req, current_etag, last_modified)</code> to enforce RFC 9110 <code>If-Match</code> / <code>If-Unmodified-Since</code> checks (<code>412 Precondition Failed</code>).
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>caching_and_assets.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let handler = web.Pipeline.new()
+    .add(web.compress_middleware(web.CompressOptions { min_bytes: 512 }))
+    .add(web.etag_middleware(web.EtagOptions {
+        weak: false
+        min_bytes: 64
+    }))
+    // Immutable browser caching for fingerprinted static assets
+    .add_prefix("/assets", web.cache_control_middleware("public, max-age=31536000, immutable"))
+    // Prevent proxy/browser caching of authenticated API responses
+    .add_prefix("/api", web.no_store_middleware())
+    .build(fn(req: http.Request) http.Response {
+        if req.path == "/assets/app.v3.css" {
+            return http.Response.new("body{margin:0;font-family:sans-serif}", 200, "text/css; charset=utf-8")
+        }
+
+        // Optimistic concurrency guard on PUT
+        if req.method == "PUT" && req.path == "/api/doc" {
+            let current_etag = web.etag(current_doc_body)
+            if web.precondition_failed(req, current_etag) {
+                return http.Response.text("Precondition Failed", 412)
+            }
+            return http.Response.text("updated")
+        }
+
+        return http.Response.json("{\"ok\":true}")
+    })
+
+// Stack-allocated zero-copy ETag formatting (24 bytes strong, 26 bytes weak):
+let buf: [u8 x 32] = { 0... }
+let n = web.etag_in(payload, &buf)</code></pre>
+          </div>
+        </section>
+
+        <!-- OBSERVABILITY, AUTH & BODY LIMITS -->
+        <section id="ops" class="doc-section">
+          <div class="section-heading">
+            <h2>Request IDs, Logging, Auth &amp; Body Limits</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/middleware.valk" target="_blank" rel="noopener">src/middleware.valk ↗</a>
+          </div>
+          <p>
+            Correlate logs across microservices with <code>request_id_middleware</code> (validating safe incoming headers or generating a 128-bit ID),
+            stream structured <code>AccessLogEntry</code> records to any custom sink with <code>logger_middleware</code>,
+            enforce per-route <code>413 Payload Too Large</code> caps with <code>body_limit_middleware</code>,
+            and protect routes with constant-time <code>basic_auth_middleware</code> or <code>bearer_auth_middleware</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>ops_and_auth.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use web
+use valk.http
+use valk.crypto
+
+server.add_middleware(web.request_id_middleware(web.RequestIdOptions {
+    header_name: "X-Request-Id"
+    trust_incoming: true
+}))
+
+server.add_middleware(web.logger_middleware(web.LoggerOptions {
+    trust_proxy: true
+    skip_fn: fn(req: http.Request) bool { return req.path == "/healthz" }
+    sink: fn(e: web.AccessLogEntry) {
+        println(e.method + " " + e.path + " " + e.status + " " + e.duration_us + "us ip=" + e.client_ip + " rid=" + e.request_id)
+    }
+}))
+
+// Per-route 5 MiB upload cap
+let upload_handler = web.apply(
+    web.body_limit_middleware(web.BodyLimitOptions {
+        max_bytes: 5 * 1024 * 1024
+        message: "Upload exceeds 5 MiB limit"
+    }),
+    handle_upload
+)
+
+// Constant-time Basic Auth (or pass verify_fn for Argon2 / bcrypt hashes)
+let admin_mw = web.basic_auth_middleware(web.BasicAuthOptions {
+    realm: "Admin"
+    users: Map[String]{ "admin" => admin_password }
+})
+
+// Bearer token verification
+let api_mw = web.bearer_auth_middleware(web.BearerAuthOptions {
+    realm: "API"
+    verify_fn: fn(tok: String) bool {
+        return crypto.constant_time_equals(tok, expected_api_token)
+    }
+})</code></pre>
+          </div>
+        </section>
+
+        <!-- TIMEOUTS, SLASHES & HTTPS -->
+        <section id="edge" class="doc-section">
+          <div class="section-heading">
+            <h2>Timeouts, Trailing Slashes &amp; HTTPS Redirects</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/middleware.valk" target="_blank" rel="noopener">src/middleware.valk ↗</a>
+          </div>
+          <p>
+            Harden the HTTP edge without external proxy scripts:
+            <code>timeout_middleware</code> races downstream handlers against a millisecond deadline, cancels a cooperative <code>sync.CancelToken</code> exposed via <code>web.request_cancel(req)</code>, and replies <code>504 Gateway Timeout</code>;
+            <code>trailing_slash_middleware</code> strips or appends slashes via redirect or rewrite while blocking <code>//evil.com/</code> open redirects;
+            and <code>https_redirect_middleware</code> upgrades plain HTTP using proxy-aware scheme detection and an explicit <code>allowed_hosts</code> allowlist.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>edge.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">server.add_middleware(web.https_redirect_middleware(web.HttpsRedirectOptions {
+    trust_proxy: true
+    trust_forwarded: true
+    trusted_proxies: .{ "10.0.0.1" }
+    allowed_hosts: .{ "app.example.com" }
+    exempt_paths: .{ "/healthz" }
+    exempt_prefixes: .{ "/.well-known/acme-challenge" }
+}))
+
+server.add_middleware(web.trailing_slash_middleware(web.TrailingSlashOptions {
+    mode: web.TrailingSlashMode.strip_redirect // or .append_redirect, .strip_rewrite, .append_rewrite
+    redirect_status: 308
+    skip_extensions: true
+}))
+
+server.add_middleware(web.timeout_middleware(web.TimeoutOptions {
+    timeout_ms: 5000
+}))
+
+// Inside a slow handler, check cooperative cancellation:
+let cancel = web.request_cancel(req)
+if isset(cancel) && cancel.is_cancelled() {
+    return http.Response.empty(504)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- SIMPLE VS ZERO-COPY APIS -->
+        <section id="direct-handler" class="doc-section">
+          <div class="section-heading">
+            <h2>Simple vs. Zero-Copy / High-Performance APIs</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-web/blob/main/src/web.valk" target="_blank" rel="noopener">src/web.valk ↗</a>
+          </div>
+          <p>
+            Every major feature in <code>valk-web</code> ships in two safe tiers (zero <code>@unsafe</code> blocks in both):
+            an ergonomic <code>http.Request</code> / <code>http.Response</code> tier, and a zero-copy / buffer-reusing tier built for
+            <code>http.DirectHandler</code> (<code>&amp;http.RequestView</code> + <code>http.ResponseWriter</code>).
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Area</th>
+                  <th>Simple Ergonomic API</th>
+                  <th>Zero-Copy / Buffer-Reusing API</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Signed cookies</td>
+                  <td><code>sign_cookie</code>, <code>verify_cookie</code>, <code>verify_cookie_any</code></td>
+                  <td><code>CookieSigner</code> (<code>sign_in</code>, <code>sign_into</code>, <code>verify_in</code>, <code>verify_into</code>, pre-normalized keys)</td>
+                </tr>
+                <tr>
+                  <td>Encrypted cookies</td>
+                  <td><code>encrypt_cookie</code>, <code>decrypt_cookie</code>, <code>decrypt_cookie_any</code></td>
+                  <td><code>CookieCipher</code> (<code>encrypt_in</code>, <code>encrypt_into</code>, <code>decrypt_in</code>, <code>decrypt_into</code>)</td>
+                </tr>
+                <tr>
+                  <td>Cookie parsing &amp; headers</td>
+                  <td><code>parse_cookies</code>, <code>format_set_cookie</code>, <code>ResponseCookieJar</code></td>
+                  <td><code>find_cookie_view</code>, <code>CookieScanner</code>, <code>each_cookie</code>, <code>format_set_cookie_into</code></td>
+                </tr>
+                <tr>
+                  <td>HTML, CSP &amp; CSRF helpers</td>
+                  <td><code>html_escape</code>, <code>csrf_hidden_input</code>, <code>csrf_meta_tag</code>, <code>CspBuilder</code></td>
+                  <td><code>html_escape_into</code>, <code>csrf_hidden_input_into</code>, <code>csrf_meta_tag_into</code>, <code>CspBuilder.build_into</code></td>
+                </tr>
+                <tr>
+                  <td>Negotiation &amp; caching</td>
+                  <td><code>accepts</code>, <code>accepts_language</code>, <code>etag</code>, <code>etag_middleware</code></td>
+                  <td><code>negotiate_*</code>, <code>accepts_*_view</code>, <code>etag_in</code>, <code>etag_into</code>, <code>is_not_modified_view</code>, <code>precondition_failed_view</code></td>
+                </tr>
+                <tr>
+                  <td>Rate limiting</td>
+                  <td><code>rate_limit_middleware</code>, <code>RateLimiter.check</code></td>
+                  <td>Sharded <code>RateLimiter</code> (<code>check_view</code>, <code>check_n_view</code>, <code>peek_view</code>), <code>rate_limit_direct_middleware</code></td>
+                </tr>
+                <tr>
+                  <td>Pipelines &amp; handlers</td>
+                  <td><code>Middleware</code>, <code>apply</code>, <code>chain</code>, <code>Pipeline</code></td>
+                  <td><code>DirectMiddleware</code>, <code>apply_direct</code>, <code>chain_direct</code>, <code>DirectPipeline</code>, <code>*_direct_middleware</code>, <code>apply_*</code>, <code>*_view</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>direct_pipeline.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let limiter = web.RateLimiter.new(500, 60000)
+
+let direct_handler = web.DirectPipeline.new()
+    .add(web.cors_preflight_direct_middleware(web.CorsOptions {
+        allowed_origins: .{ "https://app.example.com" }
+    }))
+    .add(web.rate_limit_direct_middleware(limiter, web.RateLimitOptions {
+        trust_proxy: true
+        trusted_hops: 1
+    }))
+    .add(web.body_limit_direct_middleware(web.BodyLimitOptions { max_bytes: 65536 }))
+    .add(web.cross_origin_direct_middleware())
+    .add(web.bearer_auth_direct_middleware(web.BearerAuthOptions {
+        verify_fn: fn(t: String) bool { return t == expected_token }
+    }))
+    .build(fn(req: &http.RequestView, res: http.ResponseWriter) {
+        if web.is_not_modified_view(req, "\"v1\"") {
+            res.send("", 304)
+            return
+        }
+        let hdrs = http.Headers.new()
+        web.apply_security_headers(hdrs)
+        web.apply_cors_headers(req.header_view("origin") ! "", hdrs, web.CorsOptions {
+            allowed_origins: .{ "https://app.example.com" }
+        })
+        web.apply_cache_control(hdrs, "no-store")
+        let ip = web.client_ip_view(req, web.ClientIpOptions { trust_proxy: true })
+        res.send("ok from " + ip, 200, "text/plain; charset=utf-8", hdrs)
+    })
+
+let server = http.Server.new("127.0.0.1", 8080, direct_handler)</code></pre>
+          </div>
+        </section>
+
+        <!-- HEADLESS HANDLER TESTING -->
+        <section id="testing" class="doc-section">
+          <div class="section-heading">
+            <h2>Headless Handler Testing</h2>
+          </div>
+          <p>
+            Exercise your full middleware stack inside Valk's built-in <code>test</code> blocks without mocks or external runners:
+            launch <code>http.Server</code> in a coroutine on an ephemeral loopback port, drive real requests with <code>http.Client</code>
+            (which tracks cookies across requests), assert headers and status codes, and call <code>server.shutdown()</code> cleanly.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>tests/app_test.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use web
+use valk.http
+use valk.net
+use valk.time
+
+test "Login flow enforces CSRF, persists session, and flashes once" {
+    let port: u16 = 19901
+    let store = web.MemorySessionStore.new()
+
+    let server = http.Server.new("127.0.0.1", port, fn(req: http.Request) http.Response {
+        let sess = web.session(req) ?? return http.Response.empty(500)
+        if req.method == "POST" && req.path == "/login" {
+            sess.regenerate_id()
+            sess.set("user", "alice")
+            sess.flash("notice", "Welcome!")
+            return http.Response.text("ok")
+        }
+        let u = sess.get("user") ?? "guest"
+        let f = sess.get_flash("notice") ?? ""
+        let tok = web.csrf_token(req) ?? ""
+        return http.Response.text(u + "|" + f + "|" + tok)
+    })
+    server.add_middleware(web.security_headers_middleware())
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        secret: "test-session-secret"
+        cookie: web.CookieOptions.insecure_dev()
+    }))
+    server.add_middleware(web.csrf_middleware(web.CsrfOptions {
+        secret: "test-csrf-secret"
+        cookie: web.CookieOptions.insecure_dev()
+    }))
+
+    let running = co server.start(1)
+    let i: uint = 0
+    while i < 50 {
+        let c = net.tcp_client("127.0.0.1", port) ! { time.sleep_ms(10); i++; continue }
+        c.close() _
+        break
+    }
+
+    let base = "http://127.0.0.1:" + port
+    let client = http.Client.new()
+
+    // 1. GET issues CSRF token and sets security headers
+    let r1 = client.get(base + "/") !!
+    assert((r1.headers.get("x-frame-options") ! "") == "DENY")
+    let csrf = r1.body.split("|").get(2) !!
+
+    // 2. POST without CSRF token is rejected with 403
+    let bad = client.post(base + "/login", "") !!
+    assert(bad.status == 403)
+
+    // 3. POST with valid X-CSRF-Token succeeds
+    let ok = client.post(base + "/login", "", http.Options {
+        headers: http.Headers { "X-CSRF-Token" => csrf }
+    }) !!
+    assert(ok.status == 200)
+
+    // 4. Flash appears once, then clears on next request
+    let r2 = client.get(base + "/") !!
+    assert(r2.body.starts_with("alice|Welcome!|"))
+    let r3 = client.get(base + "/") !!
+    assert(r3.body.starts_with("alice||"))
+
+    client.close()
+    server.shutdown()
+    await running !!
+}</code></pre>
+          </div>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>valk build ./tests --test --run</span>
+            <button type="button" class="copy-btn" data-copy="valk build ./tests --test --run">Copy</button>
+          </div>
+
+          <div class="page-pager">
+            <a href="security.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Security &amp; Sessions</span>
+            </a>
+            <a href="https://github.com/0xlorenz/valk-web/blob/main/docs/api.md" class="pager-link next" target="_blank" rel="noopener">
+              <span class="pager-dir">Reference ↗</span>
+              <span class="pager-title">Full API Reference</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>
