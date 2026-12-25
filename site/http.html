@@ -449,7 +449,7 @@ let server = http.Server.new("127.0.0.1", 8080, direct_handler)</code></pre>
           </div>
           <p>
             Exercise your full middleware stack inside Valk's built-in <code>test</code> blocks without mocks or external runners:
-            launch <code>http.Server</code> in a coroutine on an ephemeral loopback port, drive real requests with <code>http.Client</code>
+            launch <code>http.Server</code> in a coroutine on a random free localhost port, drive real requests with <code>http.Client</code>
             (which tracks cookies across requests), assert headers and status codes, and call <code>server.shutdown()</code> cleanly.
           </p>
 
