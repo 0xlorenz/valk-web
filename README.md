@@ -31,7 +31,7 @@ vman install github.com/0xlorenz/valk-web
 
 Middleware added first runs **outermost** — wire request IDs, logging, limits, headers, CORS, rate limiting, and compression ahead of sessions and CSRF:
 
-```rust
+```v
 use web
 use valk.http
 
