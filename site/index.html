@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>valk-web — Documentation &amp; Cookbook</title>
+  <meta name="description" content="Pure-Valk HTTP middleware and security utilities documentation with a step-by-step guide and cookbook." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">&lt;&gt;</span>
+          <span>valk-web</span>
+          <span class="brand-ver">v0.3</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html" class="active">Overview</a>
+        <a href="tutorial.html">Guide</a>
+        <a href="gallery.html">Cookbook</a>
+        <a href="https://github.com/0xlorenz/valk-web" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a href="index.html" class="active">Overview &amp; Install</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Step-by-Step Guide</div>
+        <a href="tutorial.html#setup"><span class="step-n">0</span> Project Setup</a>
+        <a href="tutorial.html#step-1"><span class="step-n">1</span> Middleware Pipeline</a>
+        <a href="tutorial.html#step-2"><span class="step-n">2</span> Cookies &amp; Sessions</a>
+        <a href="tutorial.html#step-3"><span class="step-n">3</span> Security Middleware</a>
+        <a href="tutorial.html#step-4"><span class="step-n">4</span> Compression &amp; Caching</a>
+        <a href="tutorial.html#step-5"><span class="step-n">5</span> Testing &amp; Hardening</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Cookbook</div>
+        <a href="gallery.html#cookies">Signed &amp; Encrypted Cookies</a>
+        <a href="gallery.html#sessions">Sessions &amp; Flash</a>
+        <a href="gallery.html#csrf">CSRF &amp; Fetch Metadata</a>
+        <a href="gallery.html#cors-headers">CORS &amp; Security Headers</a>
+        <a href="gallery.html#csp">CSP Builder &amp; Nonces</a>
+        <a href="gallery.html#ratelimit">Rate Limiting</a>
+        <a href="gallery.html#negotiation">Content Negotiation</a>
+        <a href="gallery.html#caching">ETags &amp; HTTP Caching</a>
+        <a href="gallery.html#compression-limits">Compression &amp; Limits</a>
+        <a href="gallery.html#routing-timeouts">Timeouts, Slashes &amp; HTTPS</a>
+        <a href="gallery.html#observability-auth">Logging, IDs &amp; Auth</a>
+        <a href="gallery.html#direct-handler">Zero-Copy DirectHandler</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Reference</div>
+        <a href="https://github.com/0xlorenz/valk-web/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-web" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">GETTING STARTED</div>
+          <h1>valk-web</h1>
+          <p>
+            Production-ready HTTP middleware and security utilities in pure Valk — signed &amp; encrypted cookies,
+            pluggable and stateless sessions, CSRF, CORS, CSP, sharded rate limiting, compression, conditional caching,
+            and zero-copy <code>DirectHandler</code> pipelines with zero external dependencies and zero <code>@unsafe</code> blocks.
+          </p>
+          <div class="btn-row">
+            <a href="tutorial.html" class="btn btn-primary">Start the Step-by-Step Guide &rarr;</a>
+            <a href="gallery.html" class="btn btn-secondary">Browse Cookbook</a>
+          </div>
+        </div>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>1. Install</h2>
+          </div>
+          <p>Requires Valk <code>0.12.0</code> or newer. Add <code>valk-web</code> to your project with <code>vman</code>:</p>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>vman install github.com/0xlorenz/valk-web</span>
+            <button type="button" class="copy-btn" data-copy="vman install github.com/0xlorenz/valk-web">Copy</button>
+          </div>
+
+          <p>Built directly on the Valk standard library (<code>valk.http</code>, <code>valk.crypto</code>, <code>valk.compress</code>), every feature ships in two safe tiers:</p>
+          <ul class="simple-list">
+            <li><strong>Ergonomic middleware &amp; helpers</strong> — Plug straight into <code>http.Server</code> or <code>http.Router</code> via <code>server.add_middleware(...)</code>, <code>web.Pipeline</code>, or <code>web.chain(...)</code>.</li>
+            <li><strong>Zero-copy &amp; buffer-reusing APIs</strong> — Stack/writer <code>*_in</code> / <code>*_into</code> formatters, borrowed <code>*_view</code> parsers, and <code>DirectPipeline</code> middleware for high-throughput <code>http.DirectHandler</code> endpoints.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>2. Read in Order</h2>
+          </div>
+          <p>Everything in these docs is organized into two clear sections — plus the generated API reference:</p>
+
+          <div class="path-list">
+            <a href="tutorial.html" class="path-item">
+              <div>
+                <h3>Part 1 — Step-by-Step Guide</h3>
+                <p>Assemble a hardened web application from scratch in 5 steps: Middleware Pipelines, Cookies &amp; Sessions, Security Middleware, Compression &amp; Caching, and Testing &amp; Hardening.</p>
+              </div>
+              <span class="path-arrow">&rarr;</span>
+            </a>
+
+            <a href="gallery.html" class="path-item">
+              <div>
+                <h3>Part 2 — Middleware &amp; Utilities Cookbook</h3>
+                <p>Copyable, focused Valk snippets for every middleware and utility in <code>valk-web</code>, filterable by topic.</p>
+              </div>
+              <span class="path-arrow">&rarr;</span>
+            </a>
+
+            <a href="https://github.com/0xlorenz/valk-web/blob/main/docs/api.md" class="path-item" target="_blank" rel="noopener">
+              <div>
+                <h3>Part 3 — Full API Reference</h3>
+                <p>Auto-generated signatures and doc comments for every class, interface, enum, and function in <code>valk-web</code>.</p>
+              </div>
+              <span class="path-arrow">↗</span>
+            </a>
+          </div>
+        </section>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>3. Minimal Example</h2>
+          </div>
+          <p>Attach request IDs, structured logging, security headers, CORS, rate limiting, sessions, and CSRF protection to any <code>valk.http.Server</code>:</p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>main.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use web
+use valk.http
+
+fn main() {
+    let store = web.MemorySessionStore.new()
+
+    let server = http.Server.new("127.0.0.1", 8080, fn(req: http.Request) http.Response {
+        let sess = web.session(req) ?? return http.Response.empty(500)
+
+        if req.method == "POST" && req.path == "/login" {
+            sess.regenerate_id()
+            web.rotate_csrf_token(req)
+            sess.set("user", "alice")
+            sess.flash("notice", "Welcome back!")
+            return http.Response.text("ok")
+        }
+
+        let user = sess.get("user") ?? "guest"
+        let notice = sess.get_flash("notice") ?? ""
+        return http.Response.html(
+            web.html_escape(user + " " + notice) + web.csrf_hidden_input(req)
+        )
+    })
+
+    server.add_middleware(web.request_id_middleware())
+    server.add_middleware(web.logger_middleware())
+    server.add_middleware(web.security_headers_middleware())
+    server.add_middleware(web.cors_middleware(web.CorsOptions {
+        allowed_origins: .{ "https://app.example.com" }
+        allow_credentials: true
+    }))
+    server.add_middleware(web.rate_limit_middleware(web.RateLimitOptions {
+        max_requests: 100
+        window_seconds: 60
+        strategy: web.RateLimitStrategy.sliding_window
+    }))
+    server.add_middleware(web.session_middleware(store, web.SessionOptions {
+        secret: "change-me-in-production"
+    }))
+    server.add_middleware(web.csrf_middleware(web.CsrfOptions {
+        secret: "change-me-too"
+    }))
+
+    server.start(4) ! panic(E.message)
+}</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Local plain-HTTP testing:</strong> <code>CookieOptions</code> defaults to <code>secure: true</code>. Pass <code>cookie: web.CookieOptions.insecure_dev()</code> when developing over plain HTTP on non-localhost hosts where browsers drop <code>Secure</code> cookies.
+          </div>
+
+          <div class="page-pager">
+            <a href="tutorial.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Step-by-Step Guide</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>
